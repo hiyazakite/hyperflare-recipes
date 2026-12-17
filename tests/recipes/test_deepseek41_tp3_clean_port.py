@@ -299,17 +299,474 @@ def test_tp4_resident_16k_c64_policy_defaults():
 def test_sm103_roce_non_trellismx_offload_policy_isolation():
     for kw in (
         {"is_sm103": True},
-        {"is_roce": True},
         {"tiered_offload": True},
         {"is_sm103": True, "trellismx": True},
-        {"is_roce": True, "trellismx": True},
+        {"is_roce": True, "is_sm121": True, "trellismx": True},
+        {"is_roce": True, "is_sm121": True, "tiered_offload": True},
+        {"is_roce": True, "is_sm121": True, "is_sm103": True},
+        {"is_roce": True, "is_sm121": False},
     ):
         pol = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=4096, **kw)
         assert pol.memory.zero_rep_attention is False
         assert pol.memory.vision_host is False
         assert pol.decode.use_cute_megakernel is False
+        assert pol.decode.roce_l2_prefetch is False
+        assert pol.decode.fuse_decode_prologue is False
         if kw.get("is_sm103"):
             assert pol.prefill.staged_compile is False
+
+    for bad_world in (1, 2, 6):
+        pol_roce_bad = DeepSeek41TP3Policy.resolve(
+            world_size=bad_world,
+            prefill_chunk_size=4096,
+            is_roce=True,
+            is_sm121=True,
+        )
+        assert pol_roce_bad.decode.use_cute_megakernel is False
+        assert pol_roce_bad.decode.roce_l2_prefetch is False
+
+
+def test_roce_sm121_resident_tp3_and_tp4_policies():
+    from ignition.parameters import ParameterContext, SpeculationParameters
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+
+    pol_tp4 = DeepSeek41TP3Policy.resolve(
+        world_size=4,
+        prefill_chunk_size=4096,
+        vocabulary_parallel_sampling=True,
+        dspark=True,
+        is_sm121=True,
+        is_roce=True,
+        speculative_graph_budget=64,
+    )
+    m4, p4, d4 = pol_tp4.memory, pol_tp4.prefill, pol_tp4.decode
+    assert m4.embed_host is False
+    assert m4.vision_host is False
+    assert m4.markov_embed_host is False
+    assert m4.peer_slab is False
+    assert m4.zero_rep_attention is False
+    assert m4.share_engram_token_map is True
+    assert m4.trim_vocab_gather is True
+    assert m4.skip_draft_vocab_gather is True
+    assert m4.share_vocab_columns is True
+    assert m4.share_engram_residual is True
+    assert m4.engram_single_chunk_decode is True
+    assert m4.scratch_pool_split == 8
+    assert m4.examples_pool_flush_bytes == (16 << 20)
+    assert pol_tp4.has_non_legacy_target_weight_layout() is False
+    assert pol_tp4.has_non_legacy_draft_weight_layout() is False
+
+    assert p4.staged_compile is False
+    assert p4.prefill_dma is False
+    assert p4.engram_no_readiness_barrier is True
+    assert p4.engram_lookup_mode == "vec4"
+    assert p4.index_side_prefill is True
+    assert p4.prefill_shared_overlap is True
+    assert p4.prefill_shared_preinit_scatter is True
+    assert p4.prefill_strided_ffn_a is True
+    assert p4.async_csf_decode is True
+    assert p4.wo_micro_chunk is True
+
+    assert d4.spec_graph_budget == 64
+    assert d4.fuse_decode_prologue is True
+    assert d4.rotary_once is True
+    assert d4.glue_pass2 is True
+    assert d4.mma_pad_once is True
+    assert d4.fuse_window_writer is True
+    assert d4.a16_qkv is True
+    assert d4.pin_small_qproj is False
+    assert d4.pin_mid_qkv_norm is False
+    assert d4.hoist_decode_l1_engram is False
+    assert d4.engram_side_layers == frozenset({1, 14})
+    assert d4.engram_side_split is False
+    assert d4.engram2_dsa_overlap is False
+    assert d4.engram_low_prio_mode == "after_q_b"
+    assert d4.index_side_stream is True
+    assert d4.dsa_r2_hoist_kva is True
+    assert d4.context_side_stream is True
+    assert d4.defer_aux_mhc is True
+    assert d4.vocab_fused_summary is True
+    assert d4.deferred_vocab_norm is True
+    assert d4.markov_batched_opt == 3
+    assert d4.draft_head_auto_act is True
+    assert d4.verify_score_block == 2048
+    assert d4.verify_correction_block == 256
+    assert d4.logprob_single_exchange is True
+    assert d4.single_row_commit is True
+    assert d4.use_cute_megakernel is True
+    assert d4.cute_megakernel_target is False
+    assert d4.cute_megakernel_draft is True
+    assert d4.cute_megakernel_full_layer is False
+    assert d4.roce_l2_prefetch is True
+
+    # SM121 RoCE TP=3 enables W4A8PersistentFFN on Target AND Draft (N=768 is not N64-eligible).
+    pol_tp3 = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=4096,
+        vocabulary_parallel_sampling=True,
+        dspark=True,
+        is_sm121=True,
+        is_roce=True,
+    )
+    assert pol_tp3.decode.use_cute_megakernel is True
+    assert pol_tp3.decode.cute_megakernel_target is True
+    assert pol_tp3.decode.cute_megakernel_draft is True
+    assert pol_tp3.decode.cute_megakernel_full_layer is False
+    assert pol_tp3.decode.a16_qkv is True
+    assert pol_tp3.decode.hoist_decode_l1_engram is False
+    assert pol_tp3.decode.draft_head_auto_act is True
+    assert pol_tp3.decode.roce_l2_prefetch is True
+    assert pol_tp3.has_non_legacy_target_weight_layout() is False
+    assert pol_tp3.has_non_legacy_draft_weight_layout() is False
+
+    # Without DSpark Markov: TP=4 disables megakernel completely; TP=3 keeps target megakernel.
+    pol_tp4_no_draft = DeepSeek41TP3Policy.resolve(
+        world_size=4, dspark=False, is_sm121=True, is_roce=True
+    )
+    assert pol_tp4_no_draft.decode.use_cute_megakernel is False
+    assert pol_tp4_no_draft.decode.cute_megakernel_target is False
+    assert pol_tp4_no_draft.decode.cute_megakernel_draft is False
+    assert pol_tp4_no_draft.decode.context_side_stream is False
+
+    pol_tp3_no_draft = DeepSeek41TP3Policy.resolve(
+        world_size=3, dspark=False, is_sm121=True, is_roce=True
+    )
+    assert pol_tp3_no_draft.decode.use_cute_megakernel is True
+    assert pol_tp3_no_draft.decode.cute_megakernel_target is True
+    assert pol_tp3_no_draft.decode.cute_megakernel_draft is False
+
+    # Forward namespace separates TP=3 (target mega=True) from TP=4 (target mega=False).
+    stub_weights = SimpleNamespace(steering=None)
+    ns_tp3 = build_forward_namespace(stub_weights, pol_tp3)
+    ns_tp4 = build_forward_namespace(stub_weights, pol_tp4)
+    assert ns_tp3["cute_megakernel"] != ns_tp4["cute_megakernel"]
+
+    # DeepSeek41Parameters.resolve_policy derives is_roce from multi_host / distinct gpu.host
+    # across planning, manifest, and prepare() paths, isolating multi-host SM120 RoCE from SM121.
+    sm121 = SimpleNamespace(capability=(12, 1), total_bytes=120 << 30, integrated=True)
+    sm120 = SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=False)
+    params = DeepSeek41Parameters(
+        prefill_chunk=4096,
+        vocabulary_parallel_sampling=True,
+        speculation=SpeculationParameters(
+            method="dspark",
+            draft_tokens=7,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+        ),
+    )
+    roce_params = replace(params, multi_host=True)
+    resolved_3 = roce_params.resolve_policy(ParameterContext(world_size=3, gpus=(sm121,) * 3))
+    resolved_4 = roce_params.resolve_policy(ParameterContext(world_size=4, gpus=(sm121,) * 4))
+    assert resolved_3.decode.cute_megakernel_target is True
+    assert resolved_3.decode.roce_l2_prefetch is True
+    assert resolved_4.decode.cute_megakernel_target is False
+    assert resolved_4.decode.cute_megakernel_draft is True
+    assert resolved_4.decode.roce_l2_prefetch is True
+
+    # Distinct gpu.host attributes also resolve RoCE even when multi_host is False on synthetic contexts.
+    sm121_hosts = tuple(
+        SimpleNamespace(capability=(12, 1), total_bytes=120 << 30, integrated=True, host=f"h{i}")
+        for i in range(3)
+    )
+    resolved_3_hosts = params.resolve_policy(ParameterContext(world_size=3, gpus=sm121_hosts))
+    assert resolved_3_hosts.decode.roce_l2_prefetch is True
+    assert resolved_3_hosts.decode.cute_megakernel_target is True
+
+    # Single-host SM121 TP=3 resolves conservative baseline (neither PCIe SM120 offload nor RoCE).
+    resolved_3_single = params.resolve_policy(ParameterContext(world_size=3, gpus=(sm121,) * 3))
+    assert resolved_3_single.decode.roce_l2_prefetch is False
+    assert resolved_3_single.decode.prune_wide_p64 is False
+    assert resolved_3_single.memory.embed_host is False
+    assert resolved_3_single.memory.host_offload_bytes == 0
+    assert resolved_3_single.memory.graph_overhead_bytes is None
+
+    resolved_sm120_roce = roce_params.resolve_policy(
+        ParameterContext(world_size=4, gpus=(sm120,) * 4)
+    )
+    cfg_sm120_roce = PreparationConfig(
+        parameters=roce_params,
+        devices=(0, 0, 0, 0),
+        hosts=("h0", "h1", "h2", "h3"),
+        is_sm121=False,
+    )
+    assert resolved_sm120_roce.decode.roce_l2_prefetch is False
+    assert resolved_sm120_roce.decode.fuse_decode_prologue is False
+    assert resolved_sm120_roce.decode.use_cute_megakernel is False
+    assert (
+        cfg_sm120_roce.policy.memory,
+        cfg_sm120_roce.policy.prefill,
+        cfg_sm120_roce.policy.decode,
+    ) == (
+        resolved_sm120_roce.memory,
+        resolved_sm120_roce.prefill,
+        resolved_sm120_roce.decode,
+    )
+
+    cfg_sm121_roce = PreparationConfig(
+        parameters=roce_params,
+        devices=(0, 0, 0),
+        hosts=("h0", "h1", "h2"),
+        is_sm121=True,
+    )
+    assert cfg_sm121_roce.policy.decode.roce_l2_prefetch is True
+    assert cfg_sm121_roce.policy.decode.cute_megakernel_target is True
+
+
+def test_recipe_planning_manifest_and_prepare_policy_parity(monkeypatch, tmp_path):
+    """Planning hooks, manifest_parameters, and prepare() agree on is_roce/is_sm121."""
+    from dataclasses import replace
+    from ignition.parameters import ParameterContext, ParameterScope, SpeculationParameters
+    from ignition.planning import Gpu, plan as derive_plan
+    from ignition.preparation import rank_group
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds41_recipe
+    from hyperflare_recipes.recipes.deepseek41.recipe import (
+        DeepSeek41Parameters,
+        RECIPE,
+        prepare,
+    )
+
+    captured: list[object] = []
+
+    def _capture_prepare_group(
+        snapshot, config, prepare_rank, *, progress, core_storage=None, ranks=None, checkpoint=None
+    ):
+        captured.append(config)
+        return config
+
+    monkeypatch.setattr(rank_group, "prepare_group", _capture_prepare_group)
+    monkeypatch.setattr(ds41_recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: True))
+
+    ckpt = RECIPE.checkpoints[0]
+    base_params = DeepSeek41Parameters(
+        prefill_chunk=4096,
+        row_shard_prefill=True,
+        row_shard_attention=False,
+        vocabulary_parallel_sampling=True,
+        speculation=SpeculationParameters(
+            method="dspark",
+            draft_tokens=7,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+        ),
+    )
+    sm120_gpus = tuple(
+        Gpu(
+            index=i,
+            name="RTX PRO 6000",
+            uuid=f"sm120-{i}",
+            total_bytes=120 << 30,
+            free_bytes=118 << 30,
+            capability=(12, 0),
+        )
+        for i in range(3)
+    )
+    sm120_96g_gpus = tuple(
+        Gpu(
+            index=i,
+            name="RTX PRO 6000",
+            uuid=f"sm120-96g-{i}",
+            total_bytes=96 << 30,
+            free_bytes=94 << 30,
+            capability=(12, 0),
+        )
+        for i in range(3)
+    )
+    sm121_gpus = tuple(
+        Gpu(
+            index=i,
+            name="NVIDIA GB10",
+            uuid=f"sm121-{i}",
+            total_bytes=120 << 30,
+            free_bytes=118 << 30,
+            capability=(12, 1),
+        )
+        for i in range(3)
+    )
+    tp3_costs = RECIPE.ranks[3]
+
+    # Case 1: Multi-host SM120 TP=3 (params.multi_host=True, ranks spanning 3 hosts).
+    # Planning hooks, manifest_parameters, and prepare() all resolve conservative RoCE baseline
+    # (device-resident weights, no host-offload subtraction, no headroom drop, no non-legacy weight fps).
+    sm120_roce_params = replace(base_params, multi_host=True)
+    sm120_roce_plan = derive_plan(
+        RECIPE,
+        ckpt,
+        sm120_gpus,
+        selected=(0, 1, 2),
+        parameters=sm120_roce_params,
+    )
+    sm120_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=sm120_roce_params,
+        gpus=sm120_gpus,
+        world_size=3,
+    )
+    sm120_hook_policy = sm120_roce_params.resolve_policy(sm120_ctx)
+    captured.clear()
+    prepare(
+        tmp_path,
+        sm120_roce_plan,
+        compile_forwards=False,
+        kernel_cache=None,
+        progress=None,
+        ranks=SimpleNamespace(hosts=("h0", "h1", "h2")),
+    )
+    assert len(captured) == 1
+    sm120_prepare_policy = captured[0].policy
+    assert sm120_prepare_policy == sm120_hook_policy
+    assert sm120_prepare_policy.memory.embed_host is False
+    assert sm120_prepare_policy.memory.tight_vram_export is False
+    assert sm120_prepare_policy.memory.host_offload_bytes == 0
+    assert sm120_prepare_policy.memory.graph_overhead_bytes is None
+    assert sm120_prepare_policy.decode.roce_l2_prefetch is False
+    assert sm120_roce_params.adjust_headroom_bytes(4 << 30, sm120_ctx) == (4 << 30)
+    assert sm120_roce_params.adjust_rank_costs(tp3_costs, sm120_ctx).graph_bytes == tp3_costs.graph_bytes
+    base_weights = RECIPE.base_weights_bytes(ckpt, 3, sm120_roce_params.speculation)
+    assert sm120_roce_params.adjust_weights_bytes(base_weights, sm120_ctx) == super(
+        DeepSeek41Parameters, sm120_roce_params
+    ).adjust_weights_bytes(base_weights, sm120_ctx)
+    sm120_manifest_keys = {k for k, _scope, _val in sm120_roce_params.manifest_parameters(sm120_ctx)}
+    assert "deepseek41.target_weight_layout_fingerprint" not in sm120_manifest_keys
+    assert "deepseek41.draft_weight_layout_fingerprint" not in sm120_manifest_keys
+
+    # Case 2: Single-host SM120 TP=3 (params.multi_host=False, ranks=None).
+    # Planning hooks, manifest_parameters, and prepare() all resolve PCIe TP=3 resident policy
+    # (host-offloaded weights, headroom drop to 0, graph_bytes cap, non-legacy weight fps).
+    sm120_single_params = replace(base_params, multi_host=False)
+    sm120_single_plan = derive_plan(
+        RECIPE,
+        ckpt,
+        sm120_96g_gpus,
+        selected=(0, 1, 2),
+        parameters=sm120_single_params,
+    )
+    sm120_single_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=sm120_single_params,
+        gpus=sm120_96g_gpus,
+        world_size=3,
+    )
+    sm120_single_hook_policy = sm120_single_params.resolve_policy(sm120_single_ctx)
+    captured.clear()
+    prepare(
+        tmp_path,
+        sm120_single_plan,
+        compile_forwards=False,
+        kernel_cache=None,
+        progress=None,
+        ranks=None,
+    )
+    assert len(captured) == 1
+    assert captured[0].policy == sm120_single_hook_policy
+    assert captured[0].is_sm121 is False
+    assert sm120_single_hook_policy.memory.embed_host is True
+    assert sm120_single_hook_policy.memory.tight_vram_export is True
+    assert sm120_single_hook_policy.memory.host_offload_bytes > 0
+    assert sm120_single_hook_policy.memory.graph_overhead_bytes == (1 << 30)
+    assert sm120_single_hook_policy.decode.roce_l2_prefetch is False
+    assert sm120_single_params.adjust_headroom_bytes(4 << 30, sm120_single_ctx) == 0
+    assert sm120_single_params.adjust_rank_costs(tp3_costs, sm120_single_ctx).graph_bytes == min(
+        tp3_costs.graph_bytes, 1 << 30
+    )
+    super_weights = super(DeepSeek41Parameters, sm120_single_params).adjust_weights_bytes(
+        base_weights, sm120_single_ctx
+    )
+    assert sm120_single_params.adjust_weights_bytes(base_weights, sm120_single_ctx) == max(
+        0, super_weights - sm120_single_hook_policy.memory.host_offload_bytes
+    )
+    sm120_single_manifest = {
+        k: (scope, val) for k, scope, val in sm120_single_params.manifest_parameters(sm120_single_ctx)
+    }
+    assert sm120_single_manifest["deepseek41.target_weight_layout_fingerprint"] == (
+        ParameterScope.TARGET_WEIGHT,
+        sm120_single_hook_policy.target_weight_layout_fingerprint(),
+    )
+    assert sm120_single_manifest["deepseek41.draft_weight_layout_fingerprint"] == (
+        ParameterScope.DRAFT_WEIGHT,
+        sm120_single_hook_policy.draft_weight_layout_fingerprint(),
+    )
+
+    # Case 3: Single-host SM121 TP=3 (params.multi_host=False, ranks=None).
+    # Planning hooks, manifest_parameters, and prepare() all resolve conservative baseline
+    # (no discrete PCIe host-offload, no RoCE L2 prefetch, no non-legacy weight fps).
+    sm121_single_params = replace(base_params, multi_host=False)
+    sm121_single_plan = derive_plan(
+        RECIPE,
+        ckpt,
+        sm121_gpus,
+        selected=(0, 1, 2),
+        parameters=sm121_single_params,
+    )
+    sm121_single_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=sm121_single_params,
+        gpus=sm121_gpus,
+        world_size=3,
+    )
+    sm121_single_hook_policy = sm121_single_params.resolve_policy(sm121_single_ctx)
+    assert sm121_single_hook_policy == sm121_single_params.resolve_policy(
+        sm121_single_ctx, is_roce=False
+    )
+    captured.clear()
+    prepare(
+        tmp_path,
+        sm121_single_plan,
+        compile_forwards=False,
+        kernel_cache=None,
+        progress=None,
+        ranks=None,
+    )
+    assert len(captured) == 1
+    assert captured[0].policy == sm121_single_hook_policy
+    assert captured[0].is_sm121 is True
+    assert sm121_single_hook_policy.memory.embed_host is False
+    assert sm121_single_hook_policy.memory.tight_vram_export is False
+    assert sm121_single_hook_policy.memory.host_offload_bytes == 0
+    assert sm121_single_hook_policy.memory.graph_overhead_bytes is None
+    assert sm121_single_hook_policy.decode.roce_l2_prefetch is False
+    assert sm121_single_hook_policy.decode.prune_wide_p64 is False
+    assert sm121_single_params.adjust_headroom_bytes(4 << 30, sm121_single_ctx) == (4 << 30)
+    assert sm121_single_params.adjust_rank_costs(tp3_costs, sm121_single_ctx).graph_bytes == tp3_costs.graph_bytes
+    assert sm121_single_params.adjust_weights_bytes(base_weights, sm121_single_ctx) == super(
+        DeepSeek41Parameters, sm121_single_params
+    ).adjust_weights_bytes(base_weights, sm121_single_ctx)
+    sm121_single_manifest_keys = {k for k, _scope, _val in sm121_single_params.manifest_parameters(sm121_single_ctx)}
+    assert "deepseek41.target_weight_layout_fingerprint" not in sm121_single_manifest_keys
+    assert "deepseek41.draft_weight_layout_fingerprint" not in sm121_single_manifest_keys
+
+    # Case 4: Multi-host SM121 TP=3 when plan.parameter_context is None:
+    # prepare() forwards is_sm121 from plan.gpus into resolve_policy() so SM121 RoCE policy activates.
+    sm121_roce_params = replace(base_params, multi_host=True)
+    sm121_roce_plan = derive_plan(
+        RECIPE,
+        ckpt,
+        sm121_gpus,
+        selected=(0, 1, 2),
+        parameters=sm121_roce_params,
+    )
+    plan_no_ctx = SimpleNamespace(**{k: getattr(sm121_roce_plan, k) for k in dir(sm121_roce_plan) if not k.startswith("_")})
+    plan_no_ctx.parameter_context = None
+    captured.clear()
+    prepare(
+        tmp_path,
+        plan_no_ctx,
+        compile_forwards=False,
+        kernel_cache=None,
+        progress=None,
+        ranks=SimpleNamespace(hosts=("h0", "h1", "h2")),
+    )
+    assert len(captured) == 1
+    assert captured[0].is_sm121 is True
+    assert captured[0].policy.decode.roce_l2_prefetch is True
+    assert captured[0].policy.decode.cute_megakernel_target is True
+    assert captured[0].policy == sm121_roce_params.resolve_policy(
+        ParameterContext(recipe=RECIPE, checkpoint=ckpt, root=sm121_roce_params, gpus=sm121_gpus, world_size=3)
+    )
 
 
 def test_trellismx_resident_and_offload_policies_tp123():
@@ -1484,6 +1941,253 @@ def test_configure_engram_side_l10_l13_and_l0_post_megakernel():
     layer0._run((res_in,), pm_in, meta, idxs, (None, None, None), engram_handoff=handoff)
     assert call_order == ["start_stage1", "attention", "cute_megakernel", "finish_stage1", "reduce_partial"]
     assert handoff == ["projected_engram"]
+
+
+def test_configure_engram_side_roce_forces_stage1_only_and_sequential_reduce():
+    from ignition.components import roce
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer, configure_engram_side
+    from hyperflare_recipes.recipes.deepseek41.staged import _engram_side_maps
+
+    roce_rt = object.__new__(roce.AllReduce)
+
+    class _FakeEngram:
+        def __init__(self, *, wait_handle=0, use_all_gather=False, rt=roce_rt):
+            self.use_all_gather = use_all_gather
+            self.lookup = SimpleNamespace(wait=SimpleNamespace(handle=wait_handle))
+            self.reduce = SimpleNamespace(runtime=rt)
+            self.enable_calls = []
+
+        def enable_side(self, *, split=False, stage1_only=False):
+            self.enable_calls.append((split, stage1_only))
+            return self
+
+    def _make_layer(*, engram=None, rt=roce_rt):
+        return SimpleNamespace(
+            boundary=None,
+            engram=engram,
+            engram_side=None,
+            engram_side_consumer=None,
+            engram_side_post_megakernel=None,
+            engram_side_post_megakernel_consumer=None,
+            engram_side_stage1=None,
+            engram_side_stage1_consumer=None,
+            engram_side_stage2=None,
+            engram_side_stage2_consumer=None,
+            cute_megakernel=None,
+            cute_megakernel_full_layer=False,
+            fused_mhc_runtime=rt,
+            attention=None,
+            tokens=8,
+        )
+
+    eng1 = _FakeEngram()
+    eng14 = _FakeEngram()
+    layers = [_make_layer() for _ in range(16)]
+    layers[1].engram = eng1
+    layers[14].engram = eng14
+
+    # Even if split=True is requested, RoCE MUST force stage1_only=True on BOTH L0->L1 and L13->L14.
+    configure_engram_side(
+        layers,
+        frozenset({1, 14}),
+        "decode",
+        split=True,
+        dsa_overlap=True,
+        tokens=8,
+        stage1_layer=10,
+        stage2_layer=13,
+        l0_post_megakernel=False,
+        runtime=roce_rt,
+    )
+    assert layers[0].engram_side_post_megakernel is eng1
+    assert layers[0].engram_side_post_megakernel_consumer == 1
+    assert layers[13].engram_side_post_megakernel is eng14
+    assert layers[13].engram_side_post_megakernel_consumer == 14
+    assert eng1.enable_calls == [(False, True)]
+    assert eng14.enable_calls == [(False, True)]
+    for lyr in layers:
+        assert lyr.engram_side is None
+        assert lyr.engram_side_stage1 is None
+        assert lyr.engram_side_stage2 is None
+
+    s1_map, s2_map, proj_map, cons_map = _engram_side_maps(SimpleNamespace(layers=layers))
+    assert s1_map == {}
+    assert s2_map == {}
+    assert proj_map == {0: 1, 13: 14}
+    assert cons_map[1] is eng1 and cons_map[14] is eng14
+
+    # When wait_handle != 0 or use_all_gather=True on RoCE, NEVER enable a side-stream collective.
+    for bad_eng in (_FakeEngram(wait_handle=7), _FakeEngram(use_all_gather=True)):
+        bad_layers = [_make_layer(), _make_layer(engram=bad_eng)]
+        configure_engram_side(bad_layers, frozenset({1}), "decode", runtime=roce_rt)
+        assert bad_layers[0].engram_side is None
+        assert bad_layers[0].engram_side_post_megakernel is None
+        assert bad_eng.enable_calls == []
+
+    # Verify non-full-megakernel PreparedLayer._run executes finish_stage1 -> reduce_partial
+    # BEFORE ffn_fused_mhc and passes reduced tensor in dependencies to enforce FX ordering.
+    call_order = []
+    recorded_deps = []
+    reduced_tensor = torch.ones((4, 25600), dtype=torch.bfloat16)
+
+    class _RunEngram:
+        def start_stage1(self, anchor, metadata, tokens=None):
+            call_order.append("start_stage1")
+            return "s1"
+
+        def finish_stage1(self, side, dep):
+            call_order.append("finish_stage1")
+            return "partial"
+
+        def reduce_partial(self, partial):
+            call_order.append("reduce_partial")
+            return reduced_tensor
+
+    class _RunAttn:
+        ratio = 0
+
+        def __call__(self, normalized, metadata, selection, **kw):
+            call_order.append("attention")
+            return torch.zeros_like(normalized), None, selection
+
+    class _RunAttnHC:
+        def post_y_norm(self, src, *, pre_mix, **kw):
+            return src, src[:, 0, :], None, None
+
+        def start_sinkhorn(self, residual, attended, trigger2=None, **kw):
+            call_order.append(("start_sinkhorn", trigger2 is reduced_tensor))
+            return SimpleNamespace(post_out=None, comb_out=None, pre_out=None)
+
+        def finish_sinkhorn(self, pending, residual, anchors=()):
+            call_order.append("finish_sinkhorn")
+
+    class _RunFfnFused:
+        wait_sinkhorn_flag = True
+        sinkhorn_done_flag = torch.zeros(1, dtype=torch.int32)
+
+        def __call__(self, attended, residual, post, comb, *, pre_mix, dependencies=(), sinkhorn_done_flag=None):
+            call_order.append("ffn_fused_mhc")
+            recorded_deps.append(dependencies)
+            return residual, attended, None, None
+
+    layer13 = PreparedLayer.__new__(PreparedLayer)
+    layer13.engram = None
+    layer13.engram_side = None
+    layer13.engram_side_post_megakernel = _RunEngram()
+    layer13.engram_side_stage1 = None
+    layer13.engram_side_stage2 = None
+    layer13.engram_low_prio_mode = "off"
+    layer13.cute_megakernel = None
+    layer13.cute_megakernel_full_layer = False
+    layer13.has_image_mask = False
+    layer13.has_valid_tokens = False
+    layer13.steering = None
+    layer13.post = None
+    layer13.split_mhc = True
+    layer13.defer_mlp_reduce = False
+    layer13.defer_ffn_sinkhorn = True
+    layer13.attention = _RunAttn()
+    layer13.attention_hc = _RunAttnHC()
+    layer13.ffn_fused_mhc = _RunFfnFused()
+    layer13.attn_fused_mhc = None
+    layer13.router_projection = lambda x: torch.zeros((x.shape[0], 4))
+    layer13.router = lambda logits, **kw: SimpleNamespace(ids=torch.zeros((logits.shape[0], 1), dtype=torch.int64), weights=torch.ones((logits.shape[0], 1)), selected_logits=None)
+    layer13.experts = lambda norm, ids, w, **kw: torch.zeros_like(norm)
+    layer13.shared = lambda norm: torch.zeros_like(norm)
+    layer13.concurrent_shared = None
+
+    handoff = []
+    res_in = torch.zeros((4, 4, 8), dtype=torch.bfloat16)
+    pm_in = torch.zeros((4, 4), dtype=torch.float32)
+    meta = SimpleNamespace(token_ids=torch.zeros((4,), dtype=torch.int64), live_counts=torch.tensor([4]))
+    idxs = SimpleNamespace(angles=None, position=None)
+    layer13._run((res_in,), pm_in, meta, idxs, (None, None, None), engram_handoff=handoff)
+    assert call_order == [
+        "start_stage1",
+        "attention",
+        "finish_stage1",
+        "reduce_partial",
+        ("start_sinkhorn", True),
+        "ffn_fused_mhc",
+        "finish_sinkhorn",
+    ]
+    assert recorded_deps == [(reduced_tensor,)]
+    assert handoff == [reduced_tensor]
+
+
+def test_roce_l2_prefetch_split_down_shared_expert_ordering():
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
+
+    events = []
+
+    class _FakeShared:
+        def start(self, normalized, *, anchors=()):
+            events.append(("shared_start", len(anchors)))
+            return "pending_sh"
+
+        def finish(self, pending, routed):
+            events.append(("shared_finish", pending))
+            return torch.ones_like(routed)
+
+    def _run_with_flag(split_after_route: bool):
+        events.clear()
+        layer = PreparedLayer.__new__(PreparedLayer)
+        layer.engram = None
+        layer.engram_side = None
+        layer.engram_side_post_megakernel = None
+        layer.engram_side_stage1 = None
+        layer.engram_side_stage2 = None
+        layer.engram_low_prio_mode = "off"
+        layer.cute_megakernel = None
+        layer.cute_megakernel_full_layer = False
+        layer.has_image_mask = False
+        layer.has_valid_tokens = False
+        layer.steering = None
+        layer.post = None
+        layer.split_mhc = False
+        layer.defer_mlp_reduce = False
+        layer.defer_ffn_sinkhorn = False
+        layer._split_shared_after_route = split_after_route
+        layer.attention_hc = lambda src, **kw: (src, None, None, src[:, 0, :])
+        layer.attention = lambda norm, meta, sel, **kw: (norm, None, sel)
+        layer.attention_reduce = lambda x: x
+        layer.ffn_hc = lambda att, res, post, comb, **kw: (res, att, torch.zeros((4, 4)), torch.zeros((4, 4, 4)))
+        layer.router_projection = lambda norm: (events.append("router_proj"), torch.zeros((norm.shape[0], 4)))[1]
+        layer.router = lambda logits, **kw: (
+            events.append("route_topk"),
+            SimpleNamespace(
+                ids=torch.zeros((logits.shape[0], 1), dtype=torch.int64),
+                weights=torch.ones((logits.shape[0], 1)),
+                selected_logits=None,
+            ),
+        )[1]
+        layer.experts = lambda norm, ids, w, **kw: (events.append("routed_moe"), torch.zeros_like(norm))[1]
+        layer.shared = None
+        layer.concurrent_shared = _FakeShared()
+        layer.mlp_reduce = lambda x, **kw: x
+        res_in = torch.zeros((4, 4, 8), dtype=torch.bfloat16)
+        pm_in = torch.zeros((4, 4), dtype=torch.float32)
+        meta = SimpleNamespace(token_ids=torch.zeros((4,), dtype=torch.int64), live_counts=torch.tensor([4]))
+        idxs = SimpleNamespace(angles=None, position=None)
+        layer._run((res_in,), pm_in, meta, idxs, (None, None, None))
+        return list(events)
+
+    # Sub-wave SM121 TP=4 (SH1 N=1152 -> 36 CTAs < 48 SMs): launch SH1 before _route_topk.
+    assert _run_with_flag(False) == [
+        "router_proj",
+        ("shared_start", 1),
+        "route_topk",
+        "routed_moe",
+        ("shared_finish", "pending_sh"),
+    ]
+    # Multi-wave TP=3 (SH1 N=1536 -> 96 CTAs): launch SH1 after _route_topk.
+    assert _run_with_flag(True) == [
+        "router_proj",
+        "route_topk",
+        ("shared_start", 2),
+        "routed_moe",
+        ("shared_finish", "pending_sh"),
+    ]
 
 
 def test_engram_quad_quant_cpu_bit_exact():

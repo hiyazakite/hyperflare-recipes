@@ -70,6 +70,7 @@ def _run_shared_expert(
     streamk_nbytes: int = 0,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
+    phase: int = 0,
 ):
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
@@ -170,73 +171,87 @@ def _run_shared_expert(
     if not fused_down and not fused_act_down and plans[-1] == 0:
         raise ValueError("missing shared-expert activation plan")
     with torch.cuda.stream(auxiliary):
-        project(source, 0, gate_up)
-        if fused_down:
-            bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
-            sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
-            run_fused_swiglu_down(
-                gate_up,
-                bases[0],
-                bases[1],
-                bases[2],
-                weights[1],
-                scales[1],
-                projected,
-                plans[1],
-                stream=auxiliary,
-                streamk_workspace=sk_ws,
-            )
-        elif fused_act_down:
-            from b12x import gemm
-            from b12x.preparation.types import plan_from_handle
-
-            bases = encoded[encoding_offsets[1]:encoding_offsets[2]]
-            oai_kwargs = (
-                {
-                    "swiglu_limit": limit,
-                    "swiglu_alpha": swiglu_alpha,
-                    "swiglu_beta": swiglu_beta,
-                }
-                if (activation != "relu2" and limit != float("inf"))
-                else {}
-            )
-            if scale_kinds[1] == 4:
-                from b12x.quantization import nvfp4
-
-                nvfp4.run_fused_act(
-                    plan=plan_from_handle(quantizers[1]),
-                    x=gate_up,
-                    fp4_out=bases[0],
-                    scale_out=bases[1],
-                    global_scale=activation_scales[1],
-                    **oai_kwargs,
+        if phase in (0, 1):
+            project(source, 0, gate_up)
+            if not fused_down and not fused_act_down:
+                if activation == "relu2":
+                    torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
+                else:
+                    torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
+            if len(weights) == 3:
+                project(source, 2, outputs[3])
+        if phase in (0, 2):
+            if fused_down:
+                bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
+                sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
+                run_fused_swiglu_down(
+                    gate_up,
+                    bases[0],
+                    bases[1],
+                    bases[2],
+                    weights[1],
+                    scales[1],
+                    projected,
+                    plans[1],
+                    stream=auxiliary,
+                    streamk_workspace=sk_ws,
                 )
-                gemm.nvfp4_mm_bases(
-                    bases[0], bases[1], weights[1], scales[1], gains[1],
-                    projected, workspace, plan=plan_from_handle(plans[1]),
+            elif fused_act_down:
+                from b12x import gemm
+                from b12x.preparation.types import plan_from_handle
+
+                bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
+                oai_kwargs = (
+                    {
+                        "swiglu_limit": limit,
+                        "swiglu_alpha": swiglu_alpha,
+                        "swiglu_beta": swiglu_beta,
+                    }
+                    if (activation != "relu2" and limit != float("inf"))
+                    else {}
                 )
+                if scale_kinds[1] == 4:
+                    from b12x.quantization import nvfp4
+
+                    nvfp4.run_fused_act(
+                        plan=plan_from_handle(quantizers[1]),
+                        x=gate_up,
+                        fp4_out=bases[0],
+                        scale_out=bases[1],
+                        global_scale=activation_scales[1],
+                        **oai_kwargs,
+                    )
+                    gemm.nvfp4_mm_bases(
+                        bases[0],
+                        bases[1],
+                        weights[1],
+                        scales[1],
+                        gains[1],
+                        projected,
+                        workspace,
+                        plan=plan_from_handle(plans[1]),
+                    )
+                else:
+                    from b12x.quantization import mxfp8
+
+                    mxfp8.run_fused_act(
+                        plan=plan_from_handle(quantizers[1]),
+                        x=gate_up,
+                        q_out=bases[0],
+                        scale_out=bases[1],
+                        **oai_kwargs,
+                    )
+                    gemm.mxfp8_mm_bases(
+                        bases[0],
+                        bases[1],
+                        weights[1],
+                        scales[1],
+                        projected,
+                        workspace,
+                        plan=plan_from_handle(plans[1]),
+                    )
             else:
-                from b12x.quantization import mxfp8
-
-                mxfp8.run_fused_act(
-                    plan=plan_from_handle(quantizers[1]),
-                    x=gate_up,
-                    q_out=bases[0],
-                    scale_out=bases[1],
-                    **oai_kwargs,
-                )
-                gemm.mxfp8_mm_bases(
-                    bases[0], bases[1], weights[1], scales[1],
-                    projected, workspace, plan=plan_from_handle(plans[1]),
-                )
-        else:
-            if activation == "relu2":
-                torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
-            else:
-                torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
-            project(intermediate, 1, projected)
-        if len(weights) == 3:
-            project(source, 2, outputs[3])
+                project(intermediate, 1, projected)
 
 
 @torch.library.custom_op("flare::start_shared_expert", mutates_args=("outputs", "workspace", "encoded"))
@@ -268,7 +283,7 @@ def _start_shared_expert(
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
-    if not launch_order:
+    if launch_order in (0, 2):
         _run_shared_expert(
             source,
             weights,
@@ -290,6 +305,7 @@ def _start_shared_expert(
             streamk_nbytes=streamk_nbytes,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            phase=1 if launch_order == 2 else 0,
         )
 
 
@@ -348,7 +364,7 @@ def _join_shared_expert(
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    if launch_order:
+    if launch_order in (1, 2):
         _run_shared_expert(
             source,
             weights,
@@ -370,6 +386,7 @@ def _join_shared_expert(
             streamk_nbytes=streamk_nbytes,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            phase=2 if launch_order == 2 else 0,
         )
     main.wait_stream(auxiliary)
 
@@ -432,7 +449,7 @@ def _start_shared_expert_preencoded(
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
-    if not launch_order:
+    if launch_order in (0, 2):
         _run_shared_expert(
             source,
             weights,
@@ -455,6 +472,7 @@ def _start_shared_expert_preencoded(
             streamk_nbytes=streamk_nbytes,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            phase=1 if launch_order == 2 else 0,
         )
 
 
@@ -515,7 +533,7 @@ def _join_shared_expert_preencoded(
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    if launch_order:
+    if launch_order in (1, 2):
         _run_shared_expert(
             source,
             weights,
@@ -538,6 +556,7 @@ def _join_shared_expert_preencoded(
             streamk_nbytes=streamk_nbytes,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            phase=2 if launch_order == 2 else 0,
         )
     main.wait_stream(auxiliary)
 
@@ -623,6 +642,7 @@ class ConcurrentSharedExpert:
         workspace: ScratchArena,
         gate_projection=None,
         defer_launch=False,
+        split_down: bool = False,
         stream=None,
         accept_external_encoded: bool = False,
         stage_strided_external_a: bool = False,
@@ -641,6 +661,10 @@ class ConcurrentSharedExpert:
         self.swiglu_beta = 0.0
         self.mlp, self.parallel_plans, self.arena = mlp, tuple(parallel_plans), workspace
         self.defer_launch = bool(defer_launch)
+        if split_down:
+            if defer_launch:
+                raise ValueError("ConcurrentSharedExpert split_down and defer_launch are mutually exclusive")
+            self.launch_order = 2
         self.accept_external_encoded = bool(accept_external_encoded)
         self.stage_strided_external_a = bool(stage_strided_external_a and accept_external_encoded)
         self.projections = (mlp.up_projection, mlp.down_projection)
@@ -791,7 +815,7 @@ class ConcurrentSharedExpert:
 
     @property
     def defer_launch(self):
-        return bool(getattr(self, "_defer_launch", bool(self.launch_order)))
+        return bool(getattr(self, "_defer_launch", self.launch_order == 1))
 
     @defer_launch.setter
     def defer_launch(self, value):
@@ -1062,8 +1086,10 @@ class ConcurrentSharedExpert:
         """Pin shared-expert scratch lifetimes after MoE pre-initialized scatter completes."""
         if self.outputs is not None:
             raise ValueError("release_preinit requires functional ConcurrentSharedExpert")
-        if getattr(self, "_defer_launch", False):
-            raise ValueError("release_preinit cannot be used with defer_launch=True")
+        if getattr(self, "launch_order", 0) != 0:
+            raise ValueError(
+                "release_preinit cannot be used with defer_launch=True or split_down=True"
+            )
         if routed is not pending.outputs[2]:
             raise ValueError("release_preinit expects routed to be the pre-initialized shared output tensor")
         scratch_outputs = [tensor for idx, tensor in enumerate(pending.outputs) if idx != 2]

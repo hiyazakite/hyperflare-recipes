@@ -897,6 +897,8 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
         getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
+        0 if comp is None else (getattr(comp, "_dual_proj", None) is not None),
+        len(getattr(getattr(attn, "wo_l2_prefetch", None), "tensors", ())),
     )
 
 
@@ -1034,9 +1036,11 @@ def _layer_structural_signature(
         bool(getattr(layer, "split_mhc", False)),
         getattr(layer, "attn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "attn_fused_mhc", None), "wait_sinkhorn_flag", False)),
+        len(getattr(getattr(layer, "attn_fused_mhc", None), "prefetch_tensors", ())),
         bool(getattr(layer, "attn_fused_mhc_deferred_mega", False)),
         getattr(layer, "ffn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "ffn_fused_mhc", None), "wait_sinkhorn_flag", False)),
+        len(getattr(getattr(layer, "ffn_fused_mhc", None), "prefetch_tensors", ())),
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,

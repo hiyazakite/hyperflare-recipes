@@ -3232,3 +3232,610 @@ def test_prepared_layer_defers_engram_side_collective_after_deferred3_attn_fused
     ]
     assert recorded_deps2 == [("ffn_fused_mhc", (reduced_tensor,))]
     assert handoff2 == [reduced_tensor]
+
+
+def test_l2_prefetch_storage_views_and_roce_fused_mhc_wiring(monkeypatch):
+    """Verify contiguous_storage_view, relocatable prefetch tensors, fake-tensor tracing, and staged signatures."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components import _l2_prefetch_cute as l2pf
+    from hyperflare_recipes.components import mhc_overlap
+    from hyperflare_recipes.recipes.deepseek41 import staged as ds41_staged
+
+    # 1. contiguous_storage_view recovers zero-copy physical views for strided MXFP8Rows layouts.
+    vals_phys = torch.arange(2 * 8 * 32, dtype=torch.uint8).view(2, 8, 32)
+    vals_logical = vals_phys.permute(1, 2, 0)  # [M, K, L], non-contiguous
+    assert not vals_logical.is_contiguous()
+    vals_view = l2pf.contiguous_storage_view(vals_logical)
+    assert vals_view is not None and vals_view.is_contiguous()
+    assert vals_view.data_ptr() == vals_phys.data_ptr()
+    assert vals_view.nbytes == vals_phys.nbytes
+
+    sc_phys = torch.arange(1 * 2 * 3 * 32 * 4 * 4, dtype=torch.uint8).view(1, 2, 3, 32, 4, 4)
+    sc_mma = sc_phys.permute(3, 4, 1, 5, 2, 0)  # [32, 4, m_tiles, 4, k_tiles, L]
+    assert not sc_mma.is_contiguous()
+    sc_view = l2pf.contiguous_storage_view(sc_mma)
+    assert sc_view is not None and sc_view.is_contiguous()
+    assert sc_view.data_ptr() == sc_phys.data_ptr()
+    assert sc_view.nbytes == sc_phys.nbytes
+
+    # Non-dense strided slice returns None cleanly.
+    sliced = torch.zeros((8, 32), dtype=torch.uint8)[:, ::2]
+    assert l2pf.contiguous_storage_view(sliced) is None
+
+    # extract_linear_prefetch_tensors / extract_wo_prefetch_tensors handle MXFP8 and BF16 weights.
+    lin_w = SimpleNamespace(weight=SimpleNamespace(values=vals_logical, scale_mma=sc_mma))
+    lin_t = l2pf.extract_linear_prefetch_tensors(lin_w)
+    assert len(lin_t) == 2 and all(t.is_contiguous() for t in lin_t)
+    wo_w = SimpleNamespace(
+        wo_a=SimpleNamespace(values=vals_logical, scale_mma=sc_mma),
+        wo_b=SimpleNamespace(values=vals_phys.clone().permute(1, 2, 0), scale_mma=sc_phys.clone().permute(3, 4, 1, 5, 2, 0)),
+    )
+    wo_t = l2pf.extract_wo_prefetch_tensors(wo_w)
+    assert len(wo_t) == 3 and all(t.is_contiguous() for t in wo_t)
+
+    # 2. PreparedFusedMhcAllReducePostYNorm threads has_l2_prefetch & relocatable pf0..pf2 through custom_op.
+    prepare_calls = []
+    launch_calls = []
+    monkeypatch.setattr(mhc_overlap, "register_finalizer", lambda session, fn: None)
+    monkeypatch.setattr(
+        mhc_overlap,
+        "roce_supports_mhc_post_y_norm",
+        lambda runtime, tokens, hidden, dtype: True,
+    )
+    monkeypatch.setattr(
+        mhc_overlap,
+        "roce_prepare_mhc_post_y_norm",
+        lambda runtime, hidden, eps, dtype, **kw: (prepare_calls.append(kw), object())[1],
+    )
+    monkeypatch.setattr(
+        "b12x.preparation.load_programs",
+        lambda obj: None,
+    )
+    monkeypatch.setattr(
+        mhc_overlap,
+        "roce_all_reduce_mhc_post_y_norm",
+        lambda *args, **kw: launch_calls.append(kw),
+    )
+
+    rt = _make_live_roce_runtime(world_size=4, rank=0, device="cpu")
+    tokens, hidden = 4, 64
+    x = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    res = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((tokens, 4), dtype=torch.float32)
+    comb = torch.zeros((tokens, 4, 4), dtype=torch.float32)
+    pre_mix = torch.zeros((tokens, 4), dtype=torch.float32)
+    w = MHCWeights(
+        fn=torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        scale=torch.zeros((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    fused = PreparedFusedMhcAllReducePostYNorm(
+        (x, res, post, comb),
+        w,
+        runtime=rt,
+        session=object(),
+        norm_eps=1e-6,
+        has_addend=False,
+        emit_mxfp8=False,
+    )
+    pf0 = torch.zeros((16, 64), dtype=torch.uint8)
+    pf1 = torch.zeros((8, 64), dtype=torch.uint8)
+    assert fused.set_l2_prefetch_tensors((pf0, pf1)) is True
+    assert fused.has_l2_prefetch is True
+    fused.enable_wait_sinkhorn_flag()
+    fused._finalize()
+    assert prepare_calls[-1]["has_l2_prefetch"] is True
+    assert prepare_calls[-1]["wait_sinkhorn_flag"] is True
+
+    # Verify custom_op passes pf0/pf1 as tensor inputs (relocatable, not mutated) in FX graph.
+    def _traced_call(x_in, res_in, post_in, comb_in, pre_in):
+        out, y, _, _ = fused(
+            x_in,
+            res_in,
+            post_in,
+            comb_in,
+            pre_mix=pre_in,
+            sinkhorn_done_flag=fused.sinkhorn_done_flag,
+        )
+        return out, y
+
+    gm = make_fx(
+        _traced_call,
+        tracing_mode="fake",
+        _allow_non_fake_inputs=True,
+        _disable_torch_fn_metadata_mode=True,
+    )(x, res, post, comb, pre_mix)
+    schema = torch.ops.flare.cluster_mhc_allreduce_post_y_norm.default._schema
+    mutated = {arg.name for arg in schema.arguments if arg.alias_info and arg.alias_info.is_write}
+    assert not (mutated & {"pf0", "pf1", "pf2"})
+    op_names = [
+        n.target._schema.name
+        for n in gm.graph.nodes
+        if n.op == "call_function" and isinstance(n.target, torch._ops.OpOverload)
+    ]
+    assert "flare::cluster_mhc_allreduce_post_y_norm" in op_names
+
+    # Verify l2_prefetch_tma rejects non-CUDA tensors and traces cleanly with CUDA FakeTensors.
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with pytest.raises(ValueError, match="requires CUDA tensors"):
+        l2pf._l2_prefetch_tma_op(pf0, pf1, None, 11_000, 250, 4)
+    with FakeTensorMode():
+        fake_pf0 = torch.empty((16, 64), dtype=torch.uint8, device="cuda:0")
+        fake_pf1 = torch.empty((8, 64), dtype=torch.uint8, device="cuda:0")
+        gm_pf = make_fx(lambda a, b: l2pf._l2_prefetch_tma_op(a, b, None, 11_000, 250, 4))(
+            fake_pf0, fake_pf1
+        )
+    pf_op_names = [
+        n.target._schema.name
+        for n in gm_pf.graph.nodes
+        if n.op == "call_function" and isinstance(n.target, torch._ops.OpOverload)
+    ]
+    assert "flare::l2_prefetch_tma" in pf_op_names
+
+    # Eager call forwards pf0, pf1, pf2=None, has_l2_prefetch=True to roce_all_reduce_mhc_post_y_norm.
+    fused(x, res, post, comb, pre_mix=pre_mix, sinkhorn_done_flag=fused.sinkhorn_done_flag)
+    assert launch_calls[-1]["has_l2_prefetch"] is True
+    assert launch_calls[-1]["pf0"] is pf0
+    assert launch_calls[-1]["pf1"] is pf1
+    assert launch_calls[-1]["pf2"] is None
+
+    # 3. staged.py preserves deferred3 carry mode and L2 prefetch signatures.
+    l_def3 = SimpleNamespace(
+        defer_ffn_sinkhorn=True,
+        defer_mlp_reduce=True,
+        ffn_fused_mhc=object(),
+        cute_megakernel=None,
+        cute_megakernel_full_layer=False,
+        post=None,
+    )
+    assert ds41_staged._layer_out_mode(l_def3) == "deferred3"
+
+    # 4. _mhc_grid_blocks expands small-token launches up to 8 CTAs only when has_l2_prefetch=True.
+    from hyperflare_recipes.components._roce_mhc_post_y_norm_cute import _mhc_grid_blocks
+
+    assert _mhc_grid_blocks(1, 32, has_l2_prefetch=False) == 1
+    assert _mhc_grid_blocks(4, 32, has_l2_prefetch=False) == 4
+    assert _mhc_grid_blocks(1, 32, has_l2_prefetch=True) == 8
+    assert _mhc_grid_blocks(4, 32, has_l2_prefetch=True) == 8
+    assert _mhc_grid_blocks(4, 4, has_l2_prefetch=True) == 4
+    assert _mhc_grid_blocks(16, 32, has_l2_prefetch=True) == 16
+
+
+def test_set_l2_prefetch_tensors_after_finalize_refreshes_runner_and_key(monkeypatch):
+    """Post-finalization set_l2_prefetch_tensors replaces both _roce_runner and _roce_expected_key."""
+    from hyperflare_recipes.components import mhc_overlap
+
+    prepare_calls = []
+    launch_calls = []
+    monkeypatch.setattr(mhc_overlap, "register_finalizer", lambda session, fn: None)
+    monkeypatch.setattr(
+        mhc_overlap,
+        "roce_supports_mhc_post_y_norm",
+        lambda runtime, tokens, hidden, dtype: True,
+    )
+
+    def _fake_prepare(runtime, hidden, eps, dtype, **kw):
+        prepare_calls.append(dict(kw))
+        return SimpleNamespace(
+            _process_key=("roce-runner", bool(kw.get("wait_sinkhorn_flag", False)), bool(kw.get("has_l2_prefetch", False))),
+            has_l2_prefetch=bool(kw.get("has_l2_prefetch", False)),
+            wait_sinkhorn_flag=bool(kw.get("wait_sinkhorn_flag", False)),
+        )
+
+    def _fake_launch(*args, **kw):
+        runner = kw["launcher"]
+        if kw.get("has_l2_prefetch", False) and not getattr(runner, "has_l2_prefetch", False):
+            raise ValueError(
+                "RoCE fused mHC launcher compiled with has_l2_prefetch=False does not accept prefetch ranges"
+            )
+        launch_calls.append(kw)
+
+    monkeypatch.setattr(mhc_overlap, "roce_prepare_mhc_post_y_norm", _fake_prepare)
+    monkeypatch.setattr("b12x.preparation.load_programs", lambda obj: None)
+    monkeypatch.setattr(mhc_overlap, "roce_all_reduce_mhc_post_y_norm", _fake_launch)
+
+    rt = _make_live_roce_runtime(world_size=4, rank=0, device="cpu")
+    tokens, hidden = 4, 64
+    x = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    res = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((tokens, 4), dtype=torch.float32)
+    comb = torch.zeros((tokens, 4, 4), dtype=torch.float32)
+    pre_mix = torch.zeros((tokens, 4), dtype=torch.float32)
+    w = MHCWeights(
+        fn=torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        scale=torch.zeros((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    fused = PreparedFusedMhcAllReducePostYNorm(
+        (x, res, post, comb),
+        w,
+        runtime=rt,
+        session=object(),
+        norm_eps=1e-6,
+        has_addend=False,
+        emit_mxfp8=False,
+        wait_sinkhorn_flag=True,
+    )
+    # Finalize BEFORE binding prefetch tensors (initial runner compiled with has_l2_prefetch=False).
+    fused._finalize()
+    initial_runner = fused._roce_runner
+    assert initial_runner is not None
+    assert initial_runner.has_l2_prefetch is False
+    assert initial_runner.wait_sinkhorn_flag is True
+    assert fused._roce_expected_key == ("roce-runner", True, False)
+
+    # Bind prefetch tensors AFTER finalization: runner and key must both refresh.
+    pf0 = torch.zeros((16, 64), dtype=torch.uint8)
+    assert fused.set_l2_prefetch_tensors((pf0,)) is True
+    assert fused._roce_runner is not initial_runner
+    assert fused._roce_runner.has_l2_prefetch is True
+    assert fused._roce_runner.wait_sinkhorn_flag is True
+    assert fused._roce_expected_key == ("roce-runner", True, True)
+    assert len(prepare_calls) == 2
+
+    # Launch must pass the refreshed runner and key without raising ValueError.
+    fused(x, res, post, comb, pre_mix=pre_mix, sinkhorn_done_flag=fused.sinkhorn_done_flag)
+    assert len(launch_calls) == 1
+    assert launch_calls[0]["launcher"] is fused._roce_runner
+    assert fused._roce_expected_key == fused._roce_runner._process_key
+    assert launch_calls[0]["has_l2_prefetch"] is True
+    assert launch_calls[0]["pf0"] is pf0
+
+    # Re-binding prefetch tensors after has_l2_prefetch is already True does not re-prepare.
+    pf1 = torch.zeros((8, 64), dtype=torch.uint8)
+    assert fused.set_l2_prefetch_tensors((pf0, pf1)) is True
+    assert len(prepare_calls) == 2
+
+
+def test_prepared_l2_prefetch_registers_low_priority_and_preserves_distinct_meta_storages(monkeypatch):
+    """PreparedL2Prefetch registers low_priority=True with caller purpose; meta/zero-ptr views stay distinct."""
+    from hyperflare_recipes.components import _l2_prefetch_cute as l2pf
+    from hyperflare_recipes.components import side_streams
+
+    reg_calls = []
+    monkeypatch.setattr(
+        side_streams,
+        "register",
+        lambda fn, purpose, device, **kw: (reg_calls.append((purpose, device, kw)), SimpleNamespace())[1],
+    )
+    monkeypatch.setattr(l2pf, "register_finalizer", lambda session, fn: None)
+
+    t0 = torch.empty((16, 64), dtype=torch.uint8, device="meta")
+    t1 = torch.empty((16, 64), dtype=torch.uint8, device="meta")
+    collected = l2pf.collect_prefetch_tensors((t0, t1, t0), device=torch.device("meta"), max_count=3)
+    assert len(collected) == 2
+
+    fake_cuda_view = SimpleNamespace(
+        device=torch.device("cuda", 0),
+        nbytes=1024,
+        data_ptr=lambda: 0,
+        untyped_storage=lambda: object(),
+    )
+    monkeypatch.setattr(l2pf, "collect_prefetch_tensors", lambda *a, **kw: (fake_cuda_view,))
+    pf = l2pf.PreparedL2Prefetch(
+        (t0,),
+        device=torch.device("cuda", 0),
+        max_ns=10_000,
+        purpose="ds41-l2-prefetch",
+        session=object(),
+    )
+    assert pf.active is True
+    assert pf.purpose == "ds41-l2-prefetch"
+    assert pf.low_priority is True
+    assert len(reg_calls) == 1
+    assert reg_calls[0][0] == "ds41-l2-prefetch"
+    assert reg_calls[0][2]["low_priority"] is True
+
+
+def test_ds41_mxfp4_megakernel_sm121_capability_probe_fails_closed(monkeypatch):
+    """SM121 low-SM admission probes b12x w4a8_ffn support and keeps full-layer megakernel gated."""
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.components import ds41_mxfp4_megakernel as mega
+
+    # Build a minimal valid FFN weight bundle on a mocked CUDA device.
+    class _FakeCudaProxy:
+        def __init__(self, shape, dtype):
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda", 0)
+
+        def is_contiguous(self):
+            return True
+
+    source = _FakeCudaProxy((4, mega.PERSISTENT_FFN_HIDDEN), torch.bfloat16)
+    router = torch.empty((384, mega.PERSISTENT_FFN_HIDDEN), dtype=torch.bfloat16, device="meta")
+    cb = torch.empty((384,), dtype=torch.float32, device="meta")
+    w13_rp = torch.empty((384, 2 * 768, mega.PERSISTENT_FFN_HIDDEN // 2), dtype=torch.uint8, device="meta")
+    w2_rp = torch.empty((384, mega.PERSISTENT_FFN_HIDDEN, 768 // 2), dtype=torch.uint8, device="meta")
+    w13_sfb = torch.empty((384, 16), dtype=torch.uint8, device="meta")
+    w2_sfb = torch.empty((384, 16), dtype=torch.uint8, device="meta")
+    gu_w = MXFP8LinearWeight(
+        weight=SimpleNamespace(
+            values=torch.empty((2 * 768, mega.PERSISTENT_FFN_HIDDEN), dtype=torch.float8_e4m3fn, device="meta"),
+            scale_mma=torch.empty((16,), dtype=torch.uint8, device="meta"),
+        ),
+        out_features=2 * 768,
+        in_features=mega.PERSISTENT_FFN_HIDDEN,
+        padded_in_features=mega.PERSISTENT_FFN_HIDDEN,
+    )
+    dn_w = MXFP8LinearWeight(
+        weight=SimpleNamespace(
+            values=torch.empty((mega.PERSISTENT_FFN_HIDDEN, 768), dtype=torch.float8_e4m3fn, device="meta"),
+            scale_mma=torch.empty((16,), dtype=torch.uint8, device="meta"),
+        ),
+        out_features=mega.PERSISTENT_FFN_HIDDEN,
+        in_features=768,
+        padded_in_features=768,
+    )
+    rep_val = SimpleNamespace(
+        intermediate_size=768,
+        weight_pack="standard",
+        n64_repack=False,
+        source_format="fp4_e8m0_k32",
+        hidden_size=mega.PERSISTENT_FFN_HIDDEN,
+        num_experts=384,
+        w13_layout="w13",
+        w13_rp=w13_rp,
+        w2_rp=w2_rp,
+        w13_sfb=w13_sfb,
+        w2_sfb=w2_sfb,
+    )
+    expert_weights = SimpleNamespace(
+        router=router,
+        correction=cb,
+        vision_correction=None,
+        shared=SimpleNamespace(gate_up=gu_w, down=dn_w),
+        experts=SimpleNamespace(
+            _impl=SimpleNamespace(
+                representation=SimpleNamespace(value=rep_val),
+                nvfp4_csf=None,
+            )
+        ),
+    )
+
+    monkeypatch.setattr(mega, "_HAS_PERSISTENT_MOE", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 1))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(multi_processor_count=48),
+    )
+
+    # Without flashinfer#559 low-SM w4a8_ffn support, fits() returns False cleanly.
+    monkeypatch.setattr(mega, "supports_w4a8_low_sm_ffn", lambda **kw: False)
+    assert (
+        mega.PreparedDS41Mxfp4Megakernel.fits(
+            source,
+            expert_weights,
+            top_k=6,
+            score_func="sqrtsoftplus",
+            renormalize=True,
+            swiglu_limit=7.0,
+        )
+        is False
+    )
+
+    # With flashinfer#559 low-SM w4a8_ffn support, FFN megakernel admits 48-SM SM121.
+    monkeypatch.setattr(mega, "supports_w4a8_low_sm_ffn", lambda **kw: True)
+    assert (
+        mega.PreparedDS41Mxfp4Megakernel.fits(
+            source,
+            expert_weights,
+            top_k=6,
+            score_func="sqrtsoftplus",
+            renormalize=True,
+            swiglu_limit=7.0,
+        )
+        is True
+    )
+
+    # Full-layer megakernel remains gated off on SM121 even when w4a8_ffn low-SM support is present.
+    layer_weights = SimpleNamespace(experts=expert_weights, attention={"output": object()}, residual=object())
+    assert (
+        mega.PreparedDS41FullLayerMegakernel.fits(
+            source,
+            layer_weights,
+            top_k=6,
+            score_func="sqrtsoftplus",
+            renormalize=True,
+            swiglu_limit=7.0,
+            world_size=1,
+        )
+        is False
+    )
+
+
+def test_concurrent_shared_expert_release_preinit_rejects_split_down():
+    """release_preinit fails closed for both defer_launch=True (launch_order=1) and split_down=True (launch_order=2)."""
+    from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert, PendingSharedExpert
+
+    owner = ConcurrentSharedExpert.__new__(ConcurrentSharedExpert)
+    owner.outputs = None
+    dummy_out = torch.zeros((4, 8), dtype=torch.bfloat16)
+    pending = PendingSharedExpert(
+        source=dummy_out,
+        external_encoded=[],
+        outputs=[dummy_out, dummy_out, dummy_out],
+        workspace=dummy_out,
+        encoded=[],
+    )
+    for launch_order in (1, 2):
+        owner.launch_order = launch_order
+        owner._defer_launch = launch_order == 1
+        with pytest.raises(ValueError, match="release_preinit cannot be used"):
+            owner.release_preinit(pending, dummy_out)
+
+
+def test_supports_w4a8_low_sm_ffn_unpatched_and_regime_forwarding(monkeypatch):
+    """Unpatched supports_w4a8_low_sm_ffn exercises real b12x.moe.persistent.supports and forwards max_rows."""
+    import b12x.moe.persistent as persistent_mod
+    from b12x.preparation.types import DeviceIdentity
+    from hyperflare_recipes.components import ds41_mxfp4_megakernel as mega
+
+    assert mega._HAS_PERSISTENT_MOE is True
+
+    # Real unpatched call against b12x.moe.persistent.supports across all FFN regimes (8, 16, 96).
+    for max_rows in (8, 16, 96):
+        assert mega.supports_w4a8_low_sm_ffn(
+            sm_count=48, num_experts=384, top_k=6, intermediate=768, max_rows=max_rows
+        ) is True
+        assert mega.supports_w4a8_low_sm_ffn(
+            sm_count=48, num_experts=128, top_k=3, intermediate=768, max_rows=max_rows
+        ) is True
+
+    # Unsupported regime and invalid sm_count fail closed against the real b12x validator.
+    assert mega.supports_w4a8_low_sm_ffn(
+        sm_count=48, num_experts=384, top_k=6, intermediate=768, max_rows=32
+    ) is False
+    assert mega.supports_w4a8_low_sm_ffn(
+        sm_count=0, num_experts=384, top_k=6, intermediate=768, max_rows=8
+    ) is False
+
+    # Spy on b12x.moe.persistent.supports to verify exact DeviceIdentity/PersistentQuery construction
+    # and narrow fail-closed exception handling.
+    seen_calls: list[tuple[object, object]] = []
+    real_supports = persistent_mod.supports
+
+    def _spy_supports(query, *, device=None):
+        seen_calls.append((query, device))
+        return real_supports(query, device=device)
+
+    monkeypatch.setattr(persistent_mod, "supports", _spy_supports)
+    assert mega.supports_w4a8_low_sm_ffn(
+        sm_count=48, num_experts=384, top_k=6, intermediate=768, max_rows=96
+    ) is True
+    assert len(seen_calls) == 1
+    query, dev = seen_calls[0]
+    assert isinstance(dev, DeviceIdentity)
+    assert dev.vendor == "nvidia"
+    assert dev.compute_capability == (12, 1)
+    assert dev.sm_count == 48
+    assert query.kind == "w4a8_ffn"
+    assert query.num_experts == 384
+    assert query.top_k == 6
+    assert query.intermediate == 768
+    assert query.max_rows == 96
+
+    for exc_cls in (TypeError, ValueError, RuntimeError):
+        monkeypatch.setattr(
+            persistent_mod, "supports", lambda *_a, _e=exc_cls, **_kw: (_ for _ in ()).throw(_e("boom"))
+        )
+        assert mega.supports_w4a8_low_sm_ffn(
+            sm_count=48, num_experts=384, top_k=6, intermediate=768, max_rows=16
+        ) is False
+
+    # Verify PreparedDS41Mxfp4Megakernel.fits forwards actual regime max_rows (8, 16, 96) from tokens.
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    monkeypatch.setattr(persistent_mod, "supports", real_supports)
+
+    class _FakeCudaProxy:
+        def __init__(self, shape, dtype):
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda", 0)
+
+        def is_contiguous(self):
+            return True
+
+    H = mega.PERSISTENT_FFN_HIDDEN
+    router = torch.empty((384, H), dtype=torch.bfloat16, device="meta")
+    cb = torch.empty((384,), dtype=torch.float32, device="meta")
+    gu_w = MXFP8LinearWeight(
+        weight=SimpleNamespace(
+            values=torch.empty((2 * 768, H), dtype=torch.float8_e4m3fn, device="meta"),
+            scale_mma=torch.empty((16,), dtype=torch.uint8, device="meta"),
+        ),
+        out_features=2 * 768,
+        in_features=H,
+        padded_in_features=H,
+    )
+    dn_w = MXFP8LinearWeight(
+        weight=SimpleNamespace(
+            values=torch.empty((H, 768), dtype=torch.float8_e4m3fn, device="meta"),
+            scale_mma=torch.empty((16,), dtype=torch.uint8, device="meta"),
+        ),
+        out_features=H,
+        in_features=768,
+        padded_in_features=768,
+    )
+    rep_val = SimpleNamespace(
+        intermediate_size=768,
+        n64_repack=False,
+        weight_pack="standard",
+        source_format="fp4_e8m0_k32",
+        hidden_size=H,
+        num_experts=384,
+        w13_layout="w13",
+        w13_rp=torch.empty((384, 2 * 768, H // 2), dtype=torch.uint8, device="meta"),
+        w2_rp=torch.empty((384, H, 768 // 2), dtype=torch.uint8, device="meta"),
+        w13_sfb=torch.empty((384, 16), dtype=torch.uint8, device="meta"),
+        w2_sfb=torch.empty((384, 16), dtype=torch.uint8, device="meta"),
+    )
+    expert_weights = SimpleNamespace(
+        router=router,
+        correction=cb,
+        vision_correction=None,
+        shared=SimpleNamespace(gate_up=gu_w, down=dn_w),
+        experts=SimpleNamespace(
+            _impl=SimpleNamespace(
+                representation=SimpleNamespace(value=rep_val),
+                nvfp4_csf=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 1))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(multi_processor_count=48),
+    )
+
+    recorded_max_rows: list[int] = []
+    real_probe = mega.supports_w4a8_low_sm_ffn
+
+    def _recording_probe(**kw):
+        recorded_max_rows.append(kw["max_rows"])
+        return real_probe(**kw)
+
+    monkeypatch.setattr(mega, "supports_w4a8_low_sm_ffn", _recording_probe)
+    for tokens, expected_regime in ((1, 8), (12, 16), (32, 96)):
+        source = _FakeCudaProxy((tokens, H), torch.bfloat16)
+        assert (
+            mega.PreparedDS41Mxfp4Megakernel.fits(
+                source,
+                expert_weights,
+                top_k=6,
+                score_func="sqrtsoftplus",
+                renormalize=True,
+                swiglu_limit=7.0,
+                max_rows=96,
+            )
+            is True
+        )
+        assert recorded_max_rows[-1] == expected_regime
+
+    # Rejecting max_rows=96 while admitting max_rows=8 must reject 32-token calls.
+    monkeypatch.setattr(
+        mega,
+        "supports_w4a8_low_sm_ffn",
+        lambda **kw: kw["max_rows"] == 8,
+    )
+    assert (
+        mega.PreparedDS41Mxfp4Megakernel.fits(
+            _FakeCudaProxy((32, H), torch.bfloat16),
+            expert_weights,
+            top_k=6,
+            score_func="sqrtsoftplus",
+            renormalize=True,
+            swiglu_limit=7.0,
+            max_rows=96,
+        )
+        is False
+    )

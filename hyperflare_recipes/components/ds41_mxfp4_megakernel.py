@@ -122,6 +122,45 @@ def supports_w4a8_canonical_presplit() -> bool:
     )
 
 
+def supports_w4a8_low_sm_ffn(
+    *,
+    sm_count: int = 48,
+    num_experts: int = 384,
+    top_k: int = 6,
+    intermediate: int = 768,
+    max_rows: int = 8,
+) -> bool:
+    """Return True when active b12x admits low-SM SM121 grids for ``w4a8_ffn``."""
+    if not _HAS_PERSISTENT_MOE:
+        return False
+    try:
+        from b12x.moe.persistent import PersistentQuery, supports as persistent_supports
+        from b12x.preparation.types import DeviceIdentity
+    except (ImportError, AttributeError):
+        return False
+    try:
+        probe_device = DeviceIdentity(
+            vendor="nvidia",
+            compute_capability=(12, 1),
+            sm_count=int(sm_count),
+            product_name="sm121-probe",
+        )
+        return bool(
+            persistent_supports(
+                PersistentQuery(
+                    kind="w4a8_ffn",
+                    num_experts=int(num_experts),
+                    top_k=int(top_k),
+                    intermediate=int(intermediate),
+                    max_rows=int(max_rows),
+                ),
+                device=probe_device,
+            )
+        )
+    except (TypeError, ValueError, RuntimeError):
+        return False
+
+
 def _weight_pack_kwargs(fn, weight_pack: str) -> dict[str, str]:
     """Return ``{'weight_pack': weight_pack}`` if accepted, or fail closed on unsupported canonical_presplit."""
     from .weights import _accepts_explicit_kwarg
@@ -363,6 +402,7 @@ def _validate_ffn_weights(
     max_rows: int,
     supported_inters: tuple[int, ...] | None = None,
     ctas_per_sm: int | None = None,
+    allow_low_sm_sm121: bool = False,
     tag: str = "DS41-MEGA",
 ) -> tuple[bool, int]:
     """Shared validation for both FFN-only and full-layer CuTe persistent megakernels."""
@@ -378,7 +418,10 @@ def _validate_ffn_weights(
     if not (1 <= tokens <= row_limit):
         return False, 0
     cap = torch.cuda.get_device_capability(source.device)
-    if cap != (12, 0):
+    if cap == (12, 1):
+        if not allow_low_sm_sm121:
+            return _reject(source.device, tokens, f"cap={cap} not supported for {tag}", tag=tag), 0
+    elif cap != (12, 0):
         return _reject(source.device, tokens, f"cap={cap}", tag=tag), 0
     if hidden != PERSISTENT_FFN_HIDDEN:
         return _reject(source.device, tokens, f"hidden={hidden}", tag=tag), 0
@@ -476,13 +519,31 @@ def _validate_ffn_weights(
         return _reject(source.device, tokens, "w13_rp/w2_rp missing or non-contiguous", tag=tag), 0
 
     csf_dec = getattr(impl, "nvfp4_csf", None)
+    regime = _resolve_ffn_regime(tokens)
     cps = (
         int(ctas_per_sm)
         if ctas_per_sm is not None
-        else _resolve_ffn_cps(tokens, _resolve_ffn_regime(tokens), experts, csf_dec is not None)
+        else _resolve_ffn_cps(tokens, regime, experts, csf_dec is not None)
     )
     sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
-    min_grid = 160 if experts == 384 else 120
+    if cap == (12, 1):
+        if not supports_w4a8_low_sm_ffn(
+            sm_count=sm_count,
+            num_experts=experts,
+            top_k=int(top_k),
+            intermediate=inter,
+            max_rows=regime,
+        ):
+            return (
+                _reject(
+                    source.device,
+                    tokens,
+                    f"cap={cap} sm_count={sm_count} max_rows={regime} requires b12x low-SM w4a8_ffn support",
+                    tag=tag,
+                ),
+                0,
+            )
+    min_grid = 24 if (cap == (12, 1) and allow_low_sm_sm121) else (160 if experts == 384 else 120)
     grid_ctas = sm_count * cps
     if grid_ctas < min_grid:
         return (
@@ -661,6 +722,7 @@ class PreparedDS41Mxfp4Megakernel:
             renormalize=renormalize,
             swiglu_limit=swiglu_limit,
             max_rows=max_rows,
+            allow_low_sm_sm121=True,
             tag="DS41-MEGA",
         )
         return ok

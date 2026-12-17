@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
@@ -3608,7 +3609,10 @@ class PreparedLayer:
             and (
                 decode_pol.cute_megakernel_draft
                 if mode == "draft"
-                else (mode in ("decode", "verify") or _mega_prefill_ok)
+                else (
+                    getattr(decode_pol, "cute_megakernel_target", True)
+                    and (mode in ("decode", "verify") or _mega_prefill_ok)
+                )
             )
             and not (self.row_shard_dma or self.row_shard_roce or self.pipelined_ffn)
             and steering is None
@@ -3745,6 +3749,17 @@ class PreparedLayer:
                     has_addend=(not _mega_fits_ffn),
                     release_dependents=True,
                 )
+                if (
+                    getattr(decode_pol, "roce_l2_prefetch", False)
+                    and 1 <= tokens <= 16
+                    and isinstance(weights.attention, Mapping)
+                ):
+                    from hyperflare_recipes.components._l2_prefetch_cute import (
+                        extract_linear_prefetch_tensors,
+                    )
+
+                    qkv_a_t = extract_linear_prefetch_tensors(weights.attention.get("qkv_a"))
+                    self.attn_fused_mhc.set_l2_prefetch_tensors(tuple(qkv_a_t[:2]))
         else:
             incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
             self.attention_hc = (
@@ -5488,6 +5503,25 @@ class PreparedLayer:
                             early_release_dependents=(self.cute_megakernel is not None),
                             experts=None if self.cute_megakernel is not None else self.experts,
                         )
+                        if (
+                            getattr(decode_pol, "roce_l2_prefetch", False)
+                            and 1 <= tokens <= 16
+                            and weights.experts is not None
+                        ):
+                            from hyperflare_recipes.components._l2_prefetch_cute import (
+                                extract_linear_prefetch_tensors,
+                            )
+
+                            router_t = extract_linear_prefetch_tensors(
+                                getattr(weights.experts, "router", None)
+                            )
+                            shared_w = getattr(weights.experts, "shared", None)
+                            sh_t = extract_linear_prefetch_tensors(
+                                None if shared_w is None else getattr(shared_w, "gate_up", None)
+                            )
+                            self.ffn_fused_mhc.set_l2_prefetch_tensors(
+                                (*router_t[:1], *sh_t[:2])
+                            )
                         _link_fused_mhc_sublayer(self.attention_hc, self.ffn_fused_mhc)
                         self.attention_reduce = self.ffn_fused_mhc
                         self.fused_mhc_runtime = runtime
@@ -5522,18 +5556,51 @@ class PreparedLayer:
                         activation_mode="auto",
                     )
                     self.concurrent_shared = None
+                    self._split_shared_after_route = False
                     if (
                         mode in ("decode", "verify", "draft")
                         and s.ffn_hc.normalized.shape[0] <= 128
                         and workspace.overlap
                     ):
                         rows = s.ffn_hc.normalized.shape[0]
+                        use_split_down = bool(decode_pol.roce_l2_prefetch and rows <= 16)
+                        up_proj = getattr(self.shared, "up_projection", None)
+                        sh1_out = getattr(up_proj, "out_features", 0)
+                        if not isinstance(sh1_out, int) or sh1_out <= 0:
+                            sh1_out = int(s.shared.gate_up.shape[-1])
+                        is_sm121_subwave_sh1 = bool(
+                            device.type == "cuda"
+                            and torch.cuda.is_available()
+                            and torch.cuda.get_device_capability(device) == (12, 1)
+                            and 1024 <= sh1_out < 1536
+                        )
+                        # On 48-SM SM121 TP=4 (SH1 N=1152 -> 36 CTAs at tile_n=32),
+                        # launching SH1 on a low-priority side stream right after
+                        # router_projection drains L2 before routed MoE evicts it
+                        # while leaving 12 SMs free for _route_topk and dispatch;
+                        # wider TP=3 SH1 (N=1536 -> 96 CTAs) launches after routing.
+                        self._split_shared_after_route = bool(
+                            use_split_down and not is_sm121_subwave_sh1
+                        )
+                        decode_shared_stream = None
+                        if use_split_down and device.type == "cuda" and torch.cuda.is_available():
+                            from hyperflare_recipes.components import side_streams
+
+                            cuda_dev = (
+                                torch.device("cuda", torch.cuda.current_device())
+                                if device.index is None
+                                else device
+                            )
+                            decode_shared_stream = side_streams.side_stream(
+                                cuda_dev, "ds41-decode-shared", low_priority=True
+                            )
                         self.concurrent_shared = ConcurrentSharedExpert(
                             self.shared,
                             parallel_plans=(self.router.plan, self.experts.plan),
                             session=session,
                             workspace=workspace,
-                            defer_launch=(rows <= 4) or (rows > 64),
+                            defer_launch=False if use_split_down else ((rows <= 4) or (rows > 64)),
+                            **({"split_down": True, "stream": decode_shared_stream} if use_split_down else {}),
                         )
                     elif (
                         mode == "prefill"
@@ -9689,7 +9756,10 @@ class PreparedLayer:
             has_engram_side
             and self.engram_low_prio_mode == "after_q_b"
             and hasattr(self.attention, "_run")
-            and getattr(self.attention, "concurrent_query", None) is None
+            and (
+                getattr(self.attention, "concurrent_query", None) is None
+                or getattr(self, "engram_side_post_megakernel", None) is not None
+            )
             and not getattr(self, "pipelined_attn", None)
         )
         # Never launch a side-stream Engram collective concurrently with attn_fused_mhc on the same oneshot channel.
@@ -10368,15 +10438,23 @@ class PreparedLayer:
                 dma_only=bool(getattr(p_eng_b0, "has_stream_dual_k6144_seg", False)),
             )
         router_logits = self.router_projection(normalized)
+        split_shared_after_route = (
+            self.concurrent_shared is not None
+            and bool(getattr(self, "_split_shared_after_route", False))
+        )
         pending = (
             None
-            if self.concurrent_shared is None
+            if (self.concurrent_shared is None or split_shared_after_route)
             else self.concurrent_shared.start(normalized, anchors=(router_logits,))
         )
         router_kwargs = {"image_mask": image_mask}
         if getattr(self, "has_valid_tokens", False):
             router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
         route = self.router(router_logits, **router_kwargs)
+        if split_shared_after_route:
+            pending = self.concurrent_shared.start(
+                normalized, anchors=(router_logits, route.ids)
+            )
         ids = route.ids
         if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
@@ -10518,6 +10596,19 @@ def _layer_is_dsa_full(layer) -> bool:
     return attn is not None and getattr(attn, "global_kv", None) is not None and bool(getattr(attn, "selectors", ()))
 
 
+def _layer_uses_roce(layer, engram=None, runtime=None) -> bool:
+    for candidate in (
+        runtime,
+        getattr(layer, "fused_mhc_runtime", None),
+        getattr(getattr(layer, "attention_reduce", None), "runtime", None),
+        getattr(getattr(layer, "mlp_reduce", None), "runtime", None),
+        getattr(getattr(engram, "reduce", None), "runtime", None),
+    ):
+        if candidate is not None and collectives._roce(candidate):
+            return True
+    return False
+
+
 def configure_engram_side(
     layers,
     engram_side_layers,
@@ -10529,6 +10620,7 @@ def configure_engram_side(
     stage1_layer: int | None = None,
     stage2_layer: int | None = None,
     l0_post_megakernel: bool = False,
+    runtime=None,
 ):
     if mode not in ("decode", "verify") or not engram_side_layers:
         return
@@ -10542,6 +10634,18 @@ def configure_engram_side(
     for index in sorted(engram_side_layers):
         engram = layers[index].engram if index < len(layers) else None
         if engram is None or index == 0:
+            continue
+        previous = layers[index - 1]
+        if _layer_uses_roce(previous, engram, runtime) or _layer_uses_roce(layers[index], engram, runtime):
+            if not _engram_side_slot_free(previous):
+                continue
+            wait_handle = getattr(getattr(getattr(engram, "lookup", None), "wait", None), "handle", 0)
+            if not getattr(engram, "use_all_gather", False) and not wait_handle:
+                previous.engram_side_post_megakernel = engram.enable_side(stage1_only=True)
+                previous.engram_side_post_megakernel_consumer = index
+            # Never run _run_side or _run_side_stage2 on RoCE: both execute a collective
+            # on the side stream concurrently with main-stream RoCE AllReduce and would
+            # race on the shared RoCE epoch counter.
             continue
         if split and index >= 2:
             s1_idx, s2_idx = index - 2, index - 1
@@ -10576,7 +10680,6 @@ def configure_engram_side(
             stage2_layer_obj.engram_side_stage2 = engram
             stage2_layer_obj.engram_side_stage2_consumer = index
             continue
-        previous = layers[index - 1]
         if not _engram_side_slot_free(previous):
             continue
         wait_handle = getattr(getattr(getattr(engram, "lookup", None), "wait", None), "handle", 0)
@@ -11868,6 +11971,7 @@ class PreparedDecoder:
             stage1_layer=decode_pol.engram2_stage1_layer,
             stage2_layer=decode_pol.engram2_stage2_layer,
             l0_post_megakernel=bool(decode_pol.l0_engram_post_megakernel),
+            runtime=runtime,
         )
         self.mma_pad_layouts = (
             mma_pad_layouts(layer.attention for layer in self.layers)

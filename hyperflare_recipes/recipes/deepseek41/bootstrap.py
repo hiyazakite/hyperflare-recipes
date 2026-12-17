@@ -142,11 +142,14 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
     if policy is not None and policy.decode.use_cute_megakernel:
-        ns["cute_megakernel"] = (
+        key: tuple[object, ...] = (
             int(policy.decode.cute_megakernel_max_rows),
             bool(policy.decode.cute_megakernel_draft),
             bool(policy.decode.cute_megakernel_full_layer),
         )
+        if not getattr(policy.decode, "cute_megakernel_target", True):
+            key = (*key, False)
+        ns["cute_megakernel"] = key
     return ns
 
 
@@ -500,6 +503,22 @@ def _forward_factories(mla_compute_mode, *, vision,
             draft_factory)
 
 
+def _devices_are_sm121(devices: tuple[int, ...]) -> bool:
+    """Return True when every local device ordinal in ``devices`` reports SM121 capability."""
+    if not devices or not torch.cuda.is_available():
+        return False
+    count = torch.cuda.device_count()
+    if count <= 0:
+        return False
+    try:
+        return all(
+            0 <= int(dev) < count and torch.cuda.get_device_capability(int(dev)) == (12, 1)
+            for dev in devices
+        )
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     parameters: DeepSeek41Parameters = field(default_factory=_default_parameters)
@@ -514,6 +533,7 @@ class PreparationConfig(BasePreparationConfig):
     draft_is_embedded: bool = False
     speculation_reference_graphs: bool = False
     sm103: SM103Config | None = None
+    is_sm121: bool | None = None
     lcm_shards: int | None = None
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
@@ -750,6 +770,11 @@ class PreparationConfig(BasePreparationConfig):
         from ignition.planning import host_shape_error
 
         if self.policy is None:
+            resolved_sm121 = (
+                _devices_are_sm121(self.devices)
+                if self.is_sm121 is None
+                else bool(self.is_sm121)
+            )
             resolved = DeepSeek41TP3Policy.resolve(
                 world_size=len(self.devices),
                 prefill_chunk_size=self.prefill_chunk_size,
@@ -762,6 +787,7 @@ class PreparationConfig(BasePreparationConfig):
                 mtp_only=self.mtp_only,
                 is_dfly2=self.is_dfly2,
                 is_sm103=self.sm103 is not None,
+                is_sm121=resolved_sm121,
                 is_roce=spans_hosts,
                 tiered_offload=self.tiered_moe_offload.enabled,
                 trellismx=self.trellismx_sidecar_sha256 is not None,
@@ -1365,9 +1391,10 @@ def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) ->
 # Side-stream purposes in DeepSeek-V4.1 that may invoke cuBLAS during warmup/capture:
 # - `ds41-index`: IndexSideChain runs `UnquantizedProjection` (`project_gates`, `index_weight`).
 # - `dspark-context`: PreparedContext side stream runs MXFP8 projections with `activation_mode="auto"`.
-# All other DS41 side streams (`ds41-engram`, `ds41-prefill-shared`, `mhc`, `ds41-logprobs`,
-# `ds41-host-embed`, `ds41-csf-decode`, `ds41-wgather-unpack`, `ds41-kv-p2p`) never invoke cuBLAS;
-# excluding them avoids allocating dead 8 MiB workspace blocks per stream in `_cublas_workspace_pool`.
+# All other DS41 side streams (`ds41-engram`, `ds41-prefill-shared`, `ds41-decode-shared`,
+# `ds41-l2-prefetch`, `mhc`, `ds41-logprobs`, `ds41-host-embed`, `ds41-csf-decode`,
+# `ds41-wgather-unpack`, `ds41-kv-p2p`) never invoke cuBLAS; excluding them avoids allocating
+# dead 8 MiB workspace blocks per stream in `_cublas_workspace_pool`.
 _CUBLAS_AUX_SIDE_STREAM_PURPOSES: tuple[str, ...] = ("ds41-index", "dspark-context")
 
 
