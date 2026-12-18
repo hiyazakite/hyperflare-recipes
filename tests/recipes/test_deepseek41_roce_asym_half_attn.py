@@ -587,6 +587,176 @@ def test_prepared_decoder_roce_asym_chunk_thresholds_and_fallbacks(monkeypatch):
     assert dec_no_rsa.row_shard_roce_asym is False
 
 
+@pytest.mark.parametrize(
+    ("row_shard_roce_asym", "defer_mlp_b", "ffn_overlaps_roce", "pipe_blocks", "expected_reserve"),
+    [
+        pytest.param(True, True, False, 4, 4, id="asym-defer-mlp-b-overrides-ffn-overlaps-false"),
+        pytest.param(True, True, False, 8, 8, id="asym-defer-mlp-b-pipe8-overrides-ffn-overlaps-false"),
+        pytest.param(True, False, False, 4, 0, id="asym-no-defer-mlp-b-honors-ffn-overlaps-false"),
+        pytest.param(True, False, True, 4, 4, id="asym-no-defer-mlp-b-honors-ffn-overlaps-true"),
+        pytest.param(False, False, False, 4, 0, id="plain-roce-honors-ffn-overlaps-false"),
+    ],
+)
+def test_prepared_layer_roce_asym_defer_mlp_b_reserves_sms_when_ffn_overlaps_roce_false(
+    monkeypatch,
+    row_shard_roce_asym,
+    defer_mlp_b,
+    ffn_overlaps_roce,
+    pipe_blocks,
+    expected_reserve,
+):
+    """PreparedLayer reserves RoCE SMs for routed experts when row_shard_roce_asym defers cr_mlp_1
+    even when ffn_overlaps_roce=False, so ScratchArena.register_parallel accepts cr_mlp_1 overlap.
+    """
+    expert_calls = []
+
+    class _FakeRocePipeRuntime(_FakeRoceRuntime):
+        def __init__(self):
+            super().__init__(world_size=4)
+            self.pipe_blocks = pipe_blocks
+
+        def plan_reduce_scatter(self, source, *, out):
+            return SimpleNamespace(memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
+
+    rt = _FakeRocePipeRuntime()
+    monkeypatch.setattr(recipe_collectives, "_roce", lambda runtime: isinstance(runtime, _FakeRoceRuntime))
+    monkeypatch.setattr(
+        recipe_collectives, "row_shard_surfaces", lambda runtime: isinstance(runtime, _FakeRoceRuntime)
+    )
+    monkeypatch.setattr(decoder, "row_shard_surfaces", recipe_collectives.row_shard_surfaces)
+    monkeypatch.setattr(recipe_collectives, "declare", lambda *args, **kwargs: None)
+    monkeypatch.setattr(recipe_collectives, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: list(range(rt.world_size)))
+    monkeypatch.setattr(
+        recipe_collectives,
+        "_roce_plan",
+        lambda runtime, coord, surface: SimpleNamespace(
+            request=lambda **kw: None,
+            memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0),
+        ),
+    )
+
+    class _StubComponent:
+        plan = None
+        single = True
+        kv_pack_cols = 576
+        up_projection = SimpleNamespace(plan=None)
+        down_projection = SimpleNamespace(plan=None)
+        activation_plan = None
+
+        def __init__(self, *args, **kwargs):
+            self.plan = SimpleNamespace(name=kwargs.get("name", "stub"))
+
+        def plans(self):
+            return (self.plan,)
+
+        def functional(self, **kwargs):
+            return self
+
+    class _SpyRoutedExperts:
+        def __init__(self, *args, workspace=None, reserve_sms=0, **kwargs):
+            self.plan = SimpleNamespace(name=kwargs.get("name", "experts"))
+            expert_calls.append({"reserve_sms": reserve_sms, "kwargs": dict(kwargs)})
+            if isinstance(workspace, ScratchArena):
+                workspace.register_cooperative_plan(self.plan, reserve_sms=reserve_sms)
+
+        def functional(self, **kwargs):
+            return self
+
+    for attr in (
+        "PreparedMHC",
+        "PreparedAttention",
+        "UnquantizedProjection",
+        "PreparedRouter",
+        "PreparedMLP",
+    ):
+        monkeypatch.setattr(decoder, attr, _StubComponent)
+    monkeypatch.setattr(decoder, "PreparedRoutedExperts", _SpyRoutedExperts)
+    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+
+    text = dict(
+        rms_norm_eps=1e-6,
+        hc_eps=1e-6,
+        hc_sinkhorn_iters=20,
+        scoring_func="sqrtsoftplus",
+        norm_topk_prob=True,
+        routed_scaling_factor=2.5,
+        swiglu_limit=10.0,
+    )
+    weights = SimpleNamespace(
+        engram=None,
+        attention=None,
+        experts=SimpleNamespace(
+            vision_correction=None,
+            router=None,
+            correction=None,
+            experts=SimpleNamespace(num_experts=384),
+            shared=None,
+        ),
+    )
+    tokens = 2048
+    scratch = decoder.Scratch.allocate(tokens, 1, 4, "meta")
+    metadata = SimpleNamespace(
+        token_ids=torch.empty(tokens, dtype=torch.int64, device="meta"),
+        live_counts=torch.empty(2, dtype=torch.int32, device="meta"),
+    )
+    if row_shard_roce_asym:
+        shard_size = tokens // (2 * rt.world_size)
+        shard_rows = (
+            torch.empty(shard_size, dtype=torch.int64, device="meta"),
+            torch.empty(shard_size, dtype=torch.int64, device="meta"),
+            torch.empty(1, dtype=torch.int32, device="meta"),
+            torch.empty(1, dtype=torch.int32, device="meta"),
+        )
+    else:
+        shard_size = tokens // rt.world_size
+        shard_rows = (
+            torch.empty(shard_size, dtype=torch.int64, device="meta"),
+            torch.empty(1, dtype=torch.int32, device="meta"),
+        )
+
+    workspace = ScratchArena("cpu", overlap=True)
+    workspace._auxiliary_stream = SimpleNamespace(cuda_stream=29)
+    layer = decoder.PreparedLayer(
+        3,
+        weights,
+        None,
+        scratch,
+        metadata,
+        SimpleNamespace(config=SimpleNamespace(text=text)),
+        None,
+        shard=TensorParallelShard(1, rt.world_size),
+        mode="prefill",
+        runtime=rt,
+        coordinator=SimpleNamespace(hosts=()),
+        session=object(),
+        name="layer3",
+        workspace=workspace,
+        carry=False,
+        defer_post=True,
+        pipelined_ffn=False,
+        pipelined_attn="full" if row_shard_roce_asym else None,
+        defer_mlp_b=defer_mlp_b,
+        row_shard_roce=True,
+        row_shard_roce_asym=row_shard_roce_asym,
+        shard_rows=shard_rows,
+        replicated_attention={"q_b_full": object()} if row_shard_roce_asym else None,
+        ffn_overlaps_roce=ffn_overlaps_roce,
+    )
+
+    assert len(expert_calls) == 1
+    assert expert_calls[0]["reserve_sms"] == expected_reserve
+    if "exact_reserve_sms" in expert_calls[0]["kwargs"]:
+        assert expert_calls[0]["kwargs"]["exact_reserve_sms"] is (expected_reserve == 0)
+    if row_shard_roce_asym and defer_mlp_b:
+        assert isinstance(layer.cr_mlp_1, ConcurrentReduceScatter)
+        assert expected_reserve >= 4
+        assert workspace._parallel_reserve_sms[id(layer.experts.plan)] == expected_reserve
+    else:
+        assert layer.cr_mlp_1 is None
+
+
 # ---------------------------------------------------------------------------
 # 2. _lower_storage DAG & single-flight RoCE anchoring tests
 # ---------------------------------------------------------------------------

@@ -5221,10 +5221,12 @@ class PreparedLayer:
                 and tokens >= 1024
             )
             self.prefill_shared_preinit_scatter = False
+            # Deferred half-1 MLP ReduceScatter in row_shard_roce_asym registers cr_mlp_1
+            # in parallel with self.experts.plan even on layers without Engram FFN overlap.
             overlaps_roce = (
                 bool(workspace.overlap)
                 if ffn_overlaps_roce is None
-                else bool(ffn_overlaps_roce)
+                else bool(ffn_overlaps_roce or (workspace.overlap and self.row_shard_roce_asym and self.defer_mlp_b))
             )
             roce_reserve_sms = _roce_reserve_sms(runtime) if (workspace.overlap and overlaps_roce) else 0
             self.experts = PreparedRoutedExperts(
