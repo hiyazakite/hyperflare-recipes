@@ -1679,3 +1679,51 @@ def test_packed_proposal_stage_preserves_fused_gather_offsets():
     assert stage.sv_offset == 64
     assert stage.sub_offset == 68
     assert stage.row_bytes == 72
+
+
+def test_sm121_roce_tp3_6144_policy_and_weight_layout_parity():
+    """TP=3 SM121 RoCE 6144 uses 768-aligned asym ladder, tight capture budget, and matches TP=4 weights."""
+    p_tp3 = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=6144,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+        is_sm121=True,
+        is_roce=True,
+        dspark=True,
+    )
+    p_tp4 = DeepSeek41TP3Policy.resolve(
+        world_size=4,
+        prefill_chunk_size=8192,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+        is_sm121=True,
+        is_roce=True,
+        dspark=True,
+    )
+    assert p_tp3.prefill.prefill_graphs == (64, 128, 256, 512, 768, 1536, 3072, 6144)
+    assert p_tp4.prefill.prefill_graphs == (64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192)
+    assert p_tp3.prefill.roce_asym_half_attn is True
+    assert p_tp3.memory.tight_vram_export is True
+    assert p_tp3.memory.indexer_bench_mib == 32
+    assert p_tp3.memory.unmap_dynamic_during_compile is True
+    assert p_tp3.memory.tuning_growth_mib == 0
+    assert p_tp3.memory.compiler_worker_device_bytes == (256 << 20)
+    assert p_tp4.memory.tight_vram_export is False
+    assert p_tp4.memory.indexer_bench_mib == 96
+    assert p_tp4.memory.tuning_growth_mib is None
+    assert p_tp4.memory.compiler_worker_device_bytes is None
+    assert p_tp4.memory.unmap_dynamic_during_compile is False
+    assert p_tp3.prefill.packed_prefill_candidates == (
+        (8, 128, 256),
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+        (16, 128, 2048),
+    )
+    assert p_tp3.target_weight_layout_fingerprint() == p_tp4.target_weight_layout_fingerprint()
+    assert p_tp3.draft_weight_layout_fingerprint() == p_tp4.draft_weight_layout_fingerprint()
