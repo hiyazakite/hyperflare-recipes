@@ -237,7 +237,10 @@ class Mistral5StatePool(PagedStateStorage):
             mtp_local_window=mtp_local_window,
         )
         specs = tuple(page_specs(config, shard, include_mtp=include_mtp_pages))
-        backing = PagedStateStorage.allocate(layout, specs, slots, pages, device, **kwargs)
+        backing = PagedStateStorage.allocate(
+            layout, specs, slots, pages, device,
+            pinned_pages=(name for name, _ in specs if name.endswith(".index_k")), **kwargs,
+        )
         return cls(
             backing=backing.backing,
             layout=backing.layout,
