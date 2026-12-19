@@ -11,6 +11,8 @@ from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.staged_history import staging_contract
+
 from .frontend import VOCABULARY, frontend_contract
 from .pool import PAGE_TOKENS
 from .vision_state import FEATURES, PATCH_CAPACITIES, PATCH_FEATURES, PATCHES_PER_FEATURE
@@ -111,7 +113,11 @@ def prepare(
     vision = {**VISION, "feature_slots": image_slots} if vision_enabled else None
     frontend = frontend_contract(include_vision=vision_enabled)
 
+    staging = getattr(pool, "staging", None)
+    kv_staging = None if staging is None else staging_contract(staging, pool.staging_arenas())
+
     return c.model_contract(
+        kv_staging=kv_staging,
         vocabulary=vocabulary,
         input_vocabulary=vocabulary,
         page_tokens=page_tokens,

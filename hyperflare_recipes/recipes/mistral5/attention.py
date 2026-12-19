@@ -28,6 +28,7 @@ from hyperflare_recipes.components.collectives import PreparedAllGather, Prepare
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.staged_history import PreparedHistoryStaging
 from hyperflare_recipes.components.selected_attention import (
     PreparedSelectedAttention,
     metadata_tensor,
@@ -1042,6 +1043,10 @@ class SparseMQAScratch:
         )
 
 
+# Prefill steps with at least this many rows stage host-resident history before attention.
+_STAGED_HISTORY_MIN_ROWS = 1024
+
+
 class PreparedSparseMQA:
     """Prepared Mistral 5 Sparse MQA mixer with FP8 block-128 or BF16 KV cache and DSA indexer."""
 
@@ -1188,6 +1193,20 @@ class PreparedSparseMQA:
                 **self._bf16_kv_options,
             ).compiled
 
+        # A prefill chunk whose history lies partly in host memory copies those pages into
+        # the declared device staging range once per layer, so attention reads every
+        # selected row from VRAM. Smaller steps read their selected host rows in place.
+        self.history_staging: PreparedHistoryStaging | None = None
+        if (
+            context is None
+            and mode == "prefill"
+            and cache.staging is not None
+            and self.tokens >= _STAGED_HISTORY_MIN_ROWS
+            and metadata.shared_page_table
+        ):
+            self.history_staging = PreparedHistoryStaging(
+                cache.staging, metadata.page_table, cache.staged_planes(), positions=metadata.positions
+            )
         self.attention: PreparedSelectedAttention | None = None
         self.dcp_slices: tuple[tuple[int, int, int, PreparedAllGather, PreparedSelectedAttention, PreparedLseReduceScatter], ...] = ()
         self._dcp_pipeline_tasks: tuple[tuple[side_streams.Task, side_streams.Task], ...] = ()
@@ -1197,7 +1216,7 @@ class PreparedSparseMQA:
                 scratch.query,
                 cache.key_cache,
                 cache.value_cache,
-                metadata.page_table,
+                metadata.page_table if self.history_staging is None else self.history_staging.staged,
                 metadata.request_ids,
                 metadata.positions,
                 decl_selected,
@@ -1461,7 +1480,12 @@ class PreparedSparseMQA:
             query = qkv[:, : self.q_size].contiguous().view(self.tokens, self.local_q_heads, self.head_dim)
             if self.context is None:
                 assert self.attention is not None
-                attn_out = self.attention(query, meta.page_table, meta.request_ids, meta.positions, selected)
+                pages = (
+                    self.history_staging()
+                    if self.history_staging is not None and meta is self.metadata
+                    else meta.page_table
+                )
+                attn_out = self.attention(query, pages, meta.request_ids, meta.positions, selected)
             else:
                 local_pos = (
                     meta.local_positions
@@ -1625,6 +1649,8 @@ class PreparedSparseMQA:
         self.last_selected_positions = selected
         if self.context is None:
             assert self.attention is not None
+            if self.history_staging is not None:
+                self.history_staging()
             self.attention()
         else:
             assert (

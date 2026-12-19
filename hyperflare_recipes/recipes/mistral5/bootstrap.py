@@ -54,6 +54,11 @@ from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
 from hyperflare_recipes.components.prompt_logprobs import prefill_variants, terminal_prefill_capacities
+from hyperflare_recipes.components.staged_history import (
+    KV_DEVICE_PAGES_BUFFER,
+    HistoryStaging,
+    history_staging_range,
+)
 from hyperflare_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
     PreparedSpeculativeCommit,
@@ -100,6 +105,7 @@ from ignition.preparation.execution import GraphSignature
 from ignition.preparation.compile_pool import worker_device_bytes_override
 from ignition.preparation.host_memory import release_page_cache, release_unused, tuning_growth_bytes_override
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_full
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
@@ -139,7 +145,7 @@ from .mixed import (
     PreparedMixedW1Round,
 )
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
-from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
+from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes, page_specs
 from .recipe import (
     RECIPE,
     Mistral5Parameters,
@@ -3079,6 +3085,30 @@ class _RankCleanup:
             self.tiered.close()
 
 
+def _history_staging_range(
+    model_cfg: Mistral5Config,
+    shard: TensorParallelShard,
+    *,
+    context: int,
+    maximum_pages: int,
+    granularity: int,
+    include_mtp: bool,
+) -> tuple[int, int]:
+    """Place one context of staging pages above the admissible virtual extent.
+
+    The staged planes are the main layers' key, value, and scale planes; the indexer
+    planes stay pinned in device memory and the MTP layer reads its history in place.
+    """
+    units = {
+        nbytes
+        for name, (nbytes,) in page_specs(model_cfg, shard, include_mtp=include_mtp)
+        if name.startswith("block") and not name.endswith(".index_k")
+    }
+    return history_staging_range(maximum_pages=maximum_pages,
+                                 context_pages=-(-context // PAGE_TOKENS),
+                                 units=units, granularity=granularity)
+
+
 def _prepare_rank_body(
     snapshot: Path,
     config: PreparationConfig,
@@ -3125,6 +3155,25 @@ def _prepare_rank_body(
         max_cache_pages = minimum_across_ranks(total_device_bytes // bytes_per_page, group)
         max_state_rows = minimum_across_ranks(max(state_rows + 1, total_device_bytes // layout.row_bytes), group)
         backed_slots = state_rows + 1 if core_storage is not None else None
+        # Single-rank cores reserve one context of KV staging pages above the admissible
+        # extent. Helios maps device buffers there and fills the device-page scalar; until
+        # then the scalar exceeds every page id, so preparation stages nothing.
+        staging = None
+        if core_storage is not None and shard.world_size == 1:
+            staging_first, staging_pages = _history_staging_range(
+                model_cfg,
+                shard,
+                context=config.context,
+                maximum_pages=max_cache_pages,
+                granularity=core_storage.granularity,
+                include_mtp=config.mtp,
+            )
+            staging = HistoryStaging(
+                first=staging_first,
+                pages=staging_pages,
+                device_pages=persistent_full((1,), 1 << 62, torch.int64, device),
+            )
+            max_cache_pages = staging_first + staging_pages
 
         pool = Mistral5StatePool.for_model(
             model_cfg,
@@ -3142,6 +3191,7 @@ def _prepare_rank_body(
             maximum_pages=max_cache_pages,
             maximum_rows=max_state_rows,
             backed_slots=backed_slots,
+            staging=staging,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=slots)
         has_steering = weights.steering is not None
@@ -3303,6 +3353,8 @@ def _prepare_rank_body(
             **completion.buffers(),
         )
         tiered.register_buffers(buffers)
+        if pool.staging is not None:
+            buffers[KV_DEVICE_PAGES_BUFFER] = pool.staging.device_pages
 
         vision_state = vision_inputs = vision_prefill = vision_storage = vision_rotary = None
         vision_owners: list[object] = []

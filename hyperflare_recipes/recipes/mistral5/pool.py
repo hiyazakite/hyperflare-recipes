@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.paged_state import PagedStateStorage
+from hyperflare_recipes.components.staged_history import HistoryStaging
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.components.state import StateLayout
 
@@ -49,6 +50,13 @@ class SparseMQACacheView:
     value_scales: torch.Tensor | None
     index_k_cache: torch.Tensor | None
     fp8_kv_cache: bool
+    # Declared staging range of these KV planes; None when prefill reads history in place.
+    staging: HistoryStaging | None = None
+
+    def staged_planes(self) -> tuple[torch.Tensor, ...]:
+        """Return the planes prefill attention reads, which history staging copies."""
+        planes = (self.key_cache, self.value_cache, self.key_scales, self.value_scales)
+        return tuple(plane for plane in planes if plane is not None)
 
 
 def _kv_page_specs(
@@ -205,6 +213,7 @@ class Mistral5StatePool(PagedStateStorage):
     page_tokens: int = PAGE_TOKENS
     include_donor_indices: bool = False
     mtp_local_window: int | None = None
+    staging: HistoryStaging | None = None
 
     @classmethod
     def for_model(
@@ -221,6 +230,7 @@ class Mistral5StatePool(PagedStateStorage):
         page_tokens: int = PAGE_TOKENS,
         include_donor_indices: bool = False,
         mtp_local_window: int | None = None,
+        staging: HistoryStaging | None = None,
         **kwargs,
     ) -> Mistral5StatePool:
         """Allocate continuation rows and KV/indexer pages for ``config``."""
@@ -255,6 +265,7 @@ class Mistral5StatePool(PagedStateStorage):
             page_tokens=page_tokens,
             include_donor_indices=bool(include_donor_indices),
             mtp_local_window=mtp_local_window,
+            staging=staging,
         )
 
     def target_partial_pages(self) -> tuple[tuple[str, torch.Tensor], ...]:
@@ -336,6 +347,20 @@ class Mistral5StatePool(PagedStateStorage):
         )
         return base_addrs, slot_strides
 
+    def staging_arenas(self) -> list[list[str]]:
+        """Group target Sparse MQA planes that share a staging buffer: one arena per plane kind.
+
+        Layers run in order on one stream, so a layer's staged pages are consumed by its
+        attention before the next layer's copies overwrite them.
+        """
+        suffixes = (".key", ".value", ".key_scales", ".value_scales")
+        names = [name for name in self.pages if name.startswith("block")]
+        return [
+            [name for name in names if name.endswith(suffix)]
+            for suffix in suffixes
+            if any(name.endswith(suffix) for name in names)
+        ]
+
     def _sparse_view(self, prefix: str, *, dsa: DSAConfig, has_indexer: bool) -> SparseMQACacheView:
         kv_heads = self.config.n_kv_heads
         head_dim = self.config.head_dim
@@ -370,6 +395,7 @@ class Mistral5StatePool(PagedStateStorage):
             value_scales=value_scales,
             index_k_cache=index_k_cache,
             fp8_kv_cache=dsa.fp8_kv_cache,
+            staging=self.staging if prefix.startswith("block") else None,
         )
 
     def sparse_mqa(self, block_idx: int) -> SparseMQACacheView:
