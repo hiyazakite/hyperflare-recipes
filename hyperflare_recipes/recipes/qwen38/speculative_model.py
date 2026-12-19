@@ -251,6 +251,7 @@ class PreparedSpeculativeRound:
         self.decoder = decoder_factory(owner.weights, scratch, self.state, owner.cache, owner.rotary,
             owner.table, owner.workspaces, owner.completion, owner.frame, owner.sequence,
             session=owner.session, name=f"{name}.target", max_cache_pages=owner.max_cache_pages,
+            history_staging=getattr(owner, "history_staging", None),
             residual_output=self.target_residual, verification=True,
             gdn_records=owner.gdn_records if width > 1 else None,
             gdn_in_place=width == 1 and owner.gdn_records is not None, **qsa_shard, **owner.collectives)

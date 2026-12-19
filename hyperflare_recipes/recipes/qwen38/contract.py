@@ -48,7 +48,7 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False):
+            regions=(), steering=False, kv_staging=None):
     vision_enabled = image_slots > 0
     kinds = {s.kind for s in signatures.values()}
     if "vision" in kinds and not vision_enabled:
@@ -95,4 +95,4 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
         graphs=graphs,
         vision={**VISION, "feature_slots": image_slots} if vision_enabled else None,
         frontend=FRONTEND if vision_enabled else frontend(vision=False),
-        core_parameters=core_parameters)
+        core_parameters=core_parameters, kv_staging=kv_staging)

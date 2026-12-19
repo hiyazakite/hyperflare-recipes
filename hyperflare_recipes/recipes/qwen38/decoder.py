@@ -569,7 +569,7 @@ class PreparedDecoder:
                  completion, frame_index, submission_sequence,
                  *, session, name: str, progress=None,
                  layer_outputs: torch.Tensor | None = None, embedding_injection=None,
-                 max_cache_pages: int | None = None,
+                 max_cache_pages: int | None = None, history_staging=None,
                  residual_output: torch.Tensor | None = None, verification: bool = False,
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
@@ -1016,7 +1016,7 @@ class PreparedDecoder:
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
                     qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
                     input_encoded=layer_input_encoded,
-                    dense_activation_mode=dense_activation_mode)
+                    dense_activation_mode=dense_activation_mode, history_staging=history_staging)
             else:
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
                     layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,

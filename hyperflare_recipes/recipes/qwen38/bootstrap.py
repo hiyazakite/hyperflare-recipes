@@ -33,6 +33,12 @@ from ignition.preparation.tuning import with_autotune_effort
 
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.staged_history import (
+    KV_DEVICE_PAGES_BUFFER,
+    HistoryStaging,
+    history_staging_range,
+    staging_contract,
+)
 from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import (
@@ -57,6 +63,7 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import (
 from ignition.preparation.capture import capture_forwards
 from .contract import prepare as prepare_contract
 from ignition.preparation.contract import history_region
+from ignition.preparation.persistent import persistent_full
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.execution import GraphSignature
@@ -1072,6 +1079,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             page_bytes = sum(sum(getattr(value, name).nbytes for name in
                 ("main_k_cache", "main_v_cache", "compressed_k_cache")) for value in cache.values())
             planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
+            # An exported single-rank core reserves one context of page ids above the
+            # planned maximum for staging prefilling requests' host-resident history.
+            # Helios backs the range with one device buffer per key and value arena and
+            # never admits those ids; preparation's device-page scalar stages nothing.
+            staging = None
+            if core_storage is not None and shard.world_size == 1:
+                staging = HistoryStaging(*history_staging_range(
+                    maximum_pages=planned_pages, context_pages=-(-config.context // 64),
+                    units={plane[0].nbytes for value in cache.values()
+                           for plane in (value.main_k_cache, value.main_v_cache)},
+                    granularity=core_storage.granularity),
+                    device_pages=persistent_full((1,), 1 << 62, torch.int64, device))
+                planned_pages = staging.first + staging.pages
             admission = AdmissionBuffers.allocate(device, vocab_size=g.vocab_size, capacity=slots)
             transfer = StateTransferMetadata.allocate(slots, device)
             frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -1120,6 +1140,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 "frame_index": frame, "submission_sequence": sequence, **completion.buffers(),
                 "sampling_grammar_mask": requests.grammar_mask, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
             tiered.register_buffers(buffers)
+            if staging is not None:
+                buffers[KV_DEVICE_PAGES_BUFFER] = staging.device_pages
             functions, signatures, decoders, owners = {}, {}, [], []
             speculation = None
             if config.mtp:
@@ -1152,6 +1174,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     prefill_capacity=config.token_capacity, max_cache_pages=planned_pages,
                     sampling_workspace=sampling_workspace,
                     verification_width=max(config.speculative_widths), **collectives)
+                # Mixed and verification decoders built from this owner read the staging range.
+                speculation.history_staging = staging
                 buffers.update(speculation.buffers())
         scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
             runtime=collective, coordinator=coordinator)
@@ -1242,6 +1266,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                             decoder = PreparedDecoder(weights, s, metadata, cache, rotary, table, workspaces,
                                 completion, frame, sequence, session=session, name=name,
                                 embedding_injection=injection, max_cache_pages=planned_pages,
+                                history_staging=staging,
                                 sampling_workspace=sampling_workspace, result_runtime=result_collective,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
                                 sample=sample,
@@ -1298,6 +1323,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     weights=weights, pool=state, requests=requests, inputs=inputs, scratch=scratch,
                     workspaces=workspaces, rotary=rotary, cache=cache, table=table, session=session,
                     completion=completion, frame=frame, sequence=sequence, max_cache_pages=planned_pages,
+                    history_staging=staging,
                     collectives=collectives, result_runtime=result_collective, sampling_workspace=sampling_workspace)
                 for enabled, batch, width, prefill in config.mixed_shapes:
                     name = f"mixed{batch}x{width}p{prefill}" + ("" if enabled else "-no-mtp")
@@ -1465,7 +1491,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec, video_spec=video_spec),
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
-            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_parallel_draft else None), embedding_tables=(0, 1) if tether_channel else (0,), regions=cache_regions, steering=has_steering),
+            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_parallel_draft else None), embedding_tables=(0, 1) if tether_channel else (0,), regions=cache_regions, steering=has_steering,
+                kv_staging=None if staging is None else staging_contract(staging, (
+                    [f"kv-{index}-key" for index in cache], [f"kv-{index}-value" for index in cache]))),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
         if (

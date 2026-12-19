@@ -122,6 +122,7 @@ class PreparedMixedRound:
             decoder_factory(owner.weights, owner.scratch.rows(batch, batch), state, owner.cache,
                 owner.rotary, owner.table, owner.workspaces, self.decode_completion, owner.frame, owner.sequence,
                 session=owner.session, name=name, max_cache_pages=owner.max_cache_pages,
+                history_staging=getattr(owner, "history_staging", None),
                 residual_output=residual, **owner.collectives)
             self.decode_sampler = PreparedSampling(self.decoder.scratch.logits[:batch], owner.requests,
                 self.decode_inputs.row_slot_ids[:batch], self.decode_inputs.row_generations[:batch],

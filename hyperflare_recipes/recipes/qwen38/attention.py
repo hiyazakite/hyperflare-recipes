@@ -24,6 +24,7 @@ from hyperflare_recipes.components.head_norm_rope import (
 )
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
+from hyperflare_recipes.components.staged_history import HistoryStaging, PreparedHistoryStaging
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
@@ -43,6 +44,9 @@ from ignition.preparation.persistent import persistent_copy, persistent_empty, p
 # positions across programs, which verification rounds (at most batch x width rows) need. Larger
 # prefill chunks use the row-per-program Triton kernel; at 128 rows it would leave the GPU nearly idle.
 _SPARSE_ATTENTION_MIN_ROWS = 512
+# Unsharded attending graphs with at least this many rows stage host-resident history
+# before attention; smaller ones read their selected host rows in place.
+_STAGED_HISTORY_MIN_ROWS = 1024
 
 # Prefill chunks of at least this width use KV-only / index-K-only weight slices and K-only MRoPE
 # under cache_only=True. Speculative verification absorption runs at <= 128 tokens and keeps full
@@ -403,7 +407,8 @@ class PreparedAttention:
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, input_encoded=None,
-                 dense_activation_mode: str = "auto") -> None:
+                 dense_activation_mode: str = "auto",
+                 history_staging: HistoryStaging | None = None) -> None:
         if dense_activation_mode not in ("auto", "a16", "quantized"):
             raise ValueError("QSA dense_activation_mode must be 'auto', 'a16', or 'quantized'")
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
@@ -583,6 +588,15 @@ class PreparedAttention:
                              "v_scale": self.binding_kwargs["v_descale"]}
         declare(session, (self.writer.request(name=f"{name}.kv_write", prepare_call=lambda materialized:
             PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
+        # A two-tier pool stages the host-resident history of a prefill-sized step into
+        # device pages once per layer, so attention reads every selected row from VRAM.
+        self.history_staging = None
+        if (history_staging is not None and not cache_only and not use_sharded
+                and self.tokens >= _STAGED_HISTORY_MIN_ROWS):
+            self.history_staging = PreparedHistoryStaging(
+                history_staging, metadata.main_block_table, (state.main_k_cache, state.main_v_cache),
+                requests=metadata.request_ids, lengths=metadata.sequence_lengths,
+                prefilling=metadata.is_prefilling)
         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
                       and workspace is projection_workspace
                       and ParallelProjections.supports(
@@ -948,6 +962,12 @@ class PreparedAttention:
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
         query = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
+        table = metadata.main_block_table
+        if self.history_staging is not None:
+            table = self.history_staging(
+                page_table=table, planes=(self.state.main_k_cache, self.state.main_v_cache),
+                requests=metadata.request_ids, lengths=metadata.sequence_lengths,
+                prefilling=metadata.is_prefilling)
         if pending_sharded is not None:
             attended, selected = self.sharded.finish_group_selection(
                 pending_sharded, query, metadata, self.workspace_bytes,
@@ -955,7 +975,7 @@ class PreparedAttention:
         else:
             attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
             selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
-            bindings = {**self.constants, "main_block_table": metadata.main_block_table,
+            bindings = {**self.constants, "main_block_table": table,
                 "compressed_block_table": metadata.compressed_block_table,
                 "raw_state_slot_ids": metadata.raw_state_slot_ids, "output": attended,
                 "selected_positions": selected}
@@ -972,6 +992,6 @@ class PreparedAttention:
                 self.concurrent.attend_runtime(source, bindings, dynamic, projection_workspaces)
         if self.sparse is not None:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
-                selected=selected, block_table=metadata.main_block_table,
+                selected=selected, block_table=table,
                 requests=metadata.request_ids, positions=metadata.query_positions)
         return self._project_output_runtime(attended, projected_qkv, metadata)
