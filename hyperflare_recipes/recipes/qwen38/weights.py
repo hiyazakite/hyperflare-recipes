@@ -271,10 +271,18 @@ class QwenWeightLoader(DirectWeightLoader):
             values.append(float(scalar.item()))
         return algorithm, "compressed_tensors", tuple(values)
 
-    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False):
+    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False, row_alignment=1):
+        if type(row_alignment) is not int or row_alignment <= 0:
+            raise ValueError("row_alignment must be a positive integer")
         storages = {self.quantization[prefix].get("storage") for prefix in prefixes}
         if storages == {None}:
-            return super()._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=columns, temporary=temporary)
+            return super()._load_nvfp4_group(
+                prefixes,
+                row_ranges=row_ranges,
+                columns=columns,
+                temporary=temporary,
+                row_alignment=row_alignment,
+            )
         if storages != {"compressed_tensors"}:
             raise ValueError("fused NVFP4 projections cannot mix compressed-tensors and ModelOpt storage")
         import torch
@@ -305,6 +313,7 @@ class QwenWeightLoader(DirectWeightLoader):
             raise ValueError("packed projections must share input width")
         stored_k = (logical_k + 127) // 128 * 128
         total_rows = sum(part.shape[0] for part, _ in parts)
+        total_rows = (total_rows + row_alignment - 1) // row_alignment * row_alignment
         empty = torch.empty if temporary else persistent_empty
         zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty

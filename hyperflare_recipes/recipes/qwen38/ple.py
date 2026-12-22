@@ -19,6 +19,7 @@ from b12x.sequence.short_conv import short_conv_out
 from safetensors import safe_open
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.recurrent import prepare_sequence_binding
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from ignition.progress import phase
 from .checkpoint_schema import PLE_PREFIX, TEXT_PREFIX
@@ -1039,15 +1040,16 @@ class PreparedPLE:
                 ),
                 invocation=short_conv.invocation_from_tensors(**args),
             )
-            self.convolution_binding = self._prepare_binding(
+            self.convolution_binding = prepare_sequence_binding(
                 self.convolution_plan,
                 args,
-                session,
-                f"{name}.convolution",
-                short_conv.bind,
+                session=session,
+                name=f"{name}.convolution",
+                public_bind=short_conv.bind,
+                mode=mode,
                 bind_plan=True,
-                attribute="convolution_binding",
                 workspace=workspace,
+                set_binding=lambda binding: setattr(self, "convolution_binding", binding),
             )
         else:
             self.convolutions = tuple(PreparedPLEConvolution(module, part.scratch, convolution_state,
