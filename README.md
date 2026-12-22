@@ -1,3 +1,60 @@
+## KV-Staging Fork (`kv-staging`)
+
+This fork of `local-inference-lab/hyperflare-recipes` pairs with
+[`hiyazakite/hyperflare-inference`](https://github.com/hiyazakite/hyperflare-inference)
+(`kv-staging` branch) to keep sparse prefill and decode throughput high under
+`--kv-cache-extend` when KV cache spills from VRAM into host RAM.
+
+### Recipe and component changes in this repository
+
+- **Whole-page prefill history staging (`hyperflare_recipes/components/staged_history.py`):**
+  copies each prefilling request's host-resident KV pages into the declared
+  `HistoryStaging` VRAM range once per layer and exposes a staged page table to
+  attention. Wired for both single-request prefill and per-request mixed prefill
+  in `qwen38` and `mistral5` (`attention.py`, `decoder.py`, `mixed.py`).
+- **Host-only selected-row decode staging (`hyperflare_recipes/components/selected_row_staging.py`):**
+  deduplicates and gathers only host-resident selected token rows inside the
+  existing `HistoryStaging` VRAM range without extra VRAM reservations:
+  - `PreparedSelectedRowStaging` for `qwen38` FP8 QSA (2 KV heads, `head_dim=256`).
+  - `PreparedMQASelectedRowStaging` for `mistral5` FP8 block-128 Sparse MQA
+    (1 KV head, `head_dim=256`, FP32 block scales) with width-8 overflow fallback
+    and a `torch.compile`-safe custom op.
+  - Both share a persistent workspace per `HistoryStaging` via
+    `WeakKeyDictionary` and bypass scanning/copies when zero pages spill.
+  - CUDA tests (`tests/components/test_selected_row_staging_cuda.py` and
+    `tests/components/test_staged_history_cuda.py`) pass 12/12 on SM120 with
+    bit-exact parity (`max_diff == 0.0`).
+- **Mistral 5 indexer pinning (`hyperflare_recipes/recipes/mistral5/state.py`):**
+  pins sparse MQA DSA indexer planes in device memory.
+- **Qwen3.8 compatibility on FlashInfer `040a51d9`:**
+  - `hyperflare_recipes/recipes/qwen38/weights.py`: accepts, validates,
+    forwards, and pads `row_alignment` in `QwenWeightLoader._load_nvfp4_group`.
+  - `hyperflare_recipes/recipes/qwen38/ple.py`: routes `PreparedPLE`
+    `sequence.short_conv` tuning through `prepare_sequence_binding` so
+    multi-candidate tuning receives its required `benchmark_call`.
+
+### Measured SM120 results (paired stack)
+
+Measured on 1× RTX PRO 6000 Blackwell (96 GB, SM120, 300 W) serving exported
+cores via `flare run` with `--kv-cache-extend`, paired with
+[`hiyazakite/hyperflare-inference`](https://github.com/hiyazakite/hyperflare-inference)
+(`kv-staging`) and FlashInfer `040a51d9`:
+
+| Model & export config | Serving cache (`--memory-limit`) | Workload | Prefill | Decode | Key GPU / quality metrics |
+|---|---|---|---:|---:|---|
+| **Qwen3.8-Flash-Next 512K** (`--expert-scale-compression csf`, vision ON; core `gb202-tp1-202612222159`) | `16,128` VRAM pages (`1,032,192` tok, `+31.9%` vs `12,224` uncompressed) + `54,185` host pages (`-2G`, extend `4500k`) | `C=8 × 32K` (`bench_kv_ram.py`, 384 dec, 0% spill) | `11,715 tok/s` (`+21.5%` vs `9,645` unstaged) | **`717.6 tok/s`** all-8 steady | `b8,w6` `26.35 ms`; `8/8` needle PASS |
+| Same Qwen3.8 CSF core | Same | `C=8 × 256K` (`bench_kv_ram.py`, 384 dec) | `10,326 tok/s` | **`469.7 tok/s`** all-8 steady (`+29.8%` vs `361.9` unstaged) | `b8,w6` `38.38 ms`; `0` promotions, `0` preemptions; `8/8` needle PASS |
+| Same Qwen3.8 CSF core | Same | `C=8 × 256K` (`bench_c8_decode.py`, seed `c8decode256k`, 1024 dec, ~100% cached) | `201.2s` pure prefill | **`504.1 tok/s`** all-8 agg (`63.0 tok/s` per-req mean) | `b8,w6` `40.65 ms`; MTP acc `51.6%` (`5,032/9,745`) |
+| **Mistral 5 Nano 1M** (`--gdp-quantization mxfp8 --draft-head-quantization nvfp4 --mtp-draft-tokens 7 --mtp-local-window 2048`; core `gb202-tp1-202612221958`) | `84,864` VRAM pages (`5,431,296` tok, `+46.5%` vs `57,920` without `--mtp-local-window 2048`) + `40,136` host pages (`-2078M`, extend `8M`) | `C=8 × 950K` (`bench_c8_decode.py`, seed `c8decode950k`, 1024 dec, 100% cached) | `591.3s` (`12,852 tok/s`; vs `850.1s` row-staged, `2,520 tok/s` unstaged) | **`447.8 tok/s`** all-8 agg (`56.0 tok/s` per-req mean; `+32.3%` vs `338.4` baseline, `+11.8%` vs `400.5` row-staged) | MTP acc `54.6%`; `b8,w2` `29.70 ms`, `b8,w4` `39.86 ms` (vs `53.35 ms` baseline) |
+
+**Limitations:** Single-GPU SM120 runs with one measurement per configuration.
+Results reflect the combined stack (engine + recipes + FlashInfer `040a51d9` +
+export flags listed above). End-to-end `--mixed-prefill` serving with
+`mistral5` per-request history staging, compressed-tensors NVFP4
+`row_alignment > 1`, multi-rank TP, and SM103/SM121 execution are untested.
+
+---
+
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
 # Hyperflare Recipes
