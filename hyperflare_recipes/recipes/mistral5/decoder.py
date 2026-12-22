@@ -138,6 +138,7 @@ class Mistral5Metadata:
         checkpoint_export: bool = False,
         use_active_width: bool = False,
         use_local_positions: bool = False,
+        use_history_staging_rows: bool = False,
         logit_rows: int | None = None,
         steering: bool = False,
     ) -> Mistral5Metadata:
@@ -157,6 +158,7 @@ class Mistral5Metadata:
                 token_page_table=token_page_table,
                 use_active_width=use_active_width,
                 use_local_positions=use_local_positions,
+                use_history_staging_rows=use_history_staging_rows,
             ),
             logit_row_indices=(
                 torch.zeros((logit_rows,), dtype=torch.int64, device=device) if logit_rows is not None else None

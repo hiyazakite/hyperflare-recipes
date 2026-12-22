@@ -306,6 +306,9 @@ class SparseMQAMetadata:
     cache_lengths: torch.Tensor
     active_width: torch.Tensor | None = None
     local_positions: torch.Tensor | None = None
+    history_requests: torch.Tensor | None = None
+    history_lengths: torch.Tensor | None = None
+    history_prefilling: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -319,6 +322,7 @@ class SparseMQAMetadata:
         token_page_table: torch.Tensor | None = None,
         use_active_width: bool = False,
         use_local_positions: bool = False,
+        use_history_staging_rows: bool = False,
     ) -> SparseMQAMetadata:
         """Allocate fixed-address metadata buffers for ``tokens`` query rows."""
         if any(type(v) is not int or v <= 0 for v in (tokens, max_seqs, max_pages_per_seq)):
@@ -357,6 +361,15 @@ class SparseMQAMetadata:
             local_positions=(
                 torch.full((tokens,), -1, dtype=torch.int64, device=device) if use_local_positions else None
             ),
+            history_requests=(
+                torch.full((tokens,), -1, dtype=torch.int64, device=device) if use_history_staging_rows else None
+            ),
+            history_lengths=(
+                torch.zeros((max_seqs,), dtype=torch.int32, device=device) if use_history_staging_rows else None
+            ),
+            history_prefilling=(
+                torch.zeros((max_seqs,), dtype=torch.bool, device=device) if use_history_staging_rows else None
+            ),
         )
 
     @property
@@ -376,6 +389,12 @@ class SparseMQAMetadata:
             self.active_width.zero_()
         if self.local_positions is not None:
             self.local_positions.fill_(-1)
+        if self.history_requests is not None:
+            self.history_requests.fill_(-1)
+        if self.history_lengths is not None:
+            self.history_lengths.zero_()
+        if self.history_prefilling is not None:
+            self.history_prefilling.zero_()
 
 
 @dataclass(frozen=True)
@@ -1207,6 +1226,23 @@ class PreparedSparseMQA:
         ):
             self.history_staging = PreparedHistoryStaging(
                 cache.staging, metadata.page_table, cache.staged_planes(), positions=metadata.positions
+            )
+        elif (
+            context is None
+            and mode == "mixed"
+            and cache.staging is not None
+            and self.tokens >= _STAGED_HISTORY_MIN_ROWS
+            and metadata.history_requests is not None
+            and metadata.history_lengths is not None
+            and metadata.history_prefilling is not None
+        ):
+            self.history_staging = PreparedHistoryStaging(
+                cache.staging,
+                metadata.page_table,
+                cache.staged_planes(),
+                requests=metadata.history_requests,
+                lengths=metadata.history_lengths,
+                prefilling=metadata.history_prefilling,
             )
         self.selected_row_staging: PreparedMQASelectedRowStaging | None = None
         if (

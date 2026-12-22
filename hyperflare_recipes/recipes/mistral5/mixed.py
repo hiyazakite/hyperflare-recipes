@@ -500,6 +500,16 @@ def populate_mixed_metadata(
         valid_pos = live & (phys_page >= 0)
         global_pos = torch.where(valid_pos, pos, -1)
         mixed_meta.sparse_mqa.request_ids.copy_(torch.where(valid_pos, row_idx, -1).to(torch.int32))
+        if mixed_meta.sparse_mqa.history_requests is not None:
+            assert (
+                mixed_meta.sparse_mqa.history_lengths is not None
+                and mixed_meta.sparse_mqa.history_prefilling is not None
+            )
+            mixed_meta.sparse_mqa.history_requests.copy_(mixed_meta.sparse_mqa.request_ids.to(torch.int64))
+            mixed_meta.sparse_mqa.history_lengths.copy_(
+                (comb_starts_pos + comb_lengths).clamp_min(0).to(torch.int32)
+            )
+            mixed_meta.sparse_mqa.history_prefilling.copy_(is_active_prompt_row)
         mixed_meta.sparse_mqa.positions.copy_(global_pos)
         mixed_meta.sparse_mqa.slots.copy_(
             torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
@@ -626,6 +636,7 @@ class PreparedMixedW1Core:
             shared_page_table=False,
             token_page_table=None if shared_token_page_table is None else shared_token_page_table[:tokens],
             use_local_positions=context is not None,
+            use_history_staging_rows=context is None,
             logit_rows=sample_rows,
             steering=has_steering,
         )
@@ -995,6 +1006,7 @@ class PreparedMixedSpeculativeRound:
             shared_page_table=False,
             token_page_table=None if shared_token_page_table is None else shared_token_page_table[: self.tokens],
             use_local_positions=ctx.context is not None,
+            use_history_staging_rows=ctx.context is None,
             logit_rows=self.sample_rows,
             steering=has_steering,
         )
