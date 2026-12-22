@@ -25,6 +25,7 @@ from hyperflare_recipes.components.head_norm_rope import (
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.staged_history import HistoryStaging, PreparedHistoryStaging
+from hyperflare_recipes.components.selected_row_staging import PreparedSelectedRowStaging
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
@@ -47,6 +48,8 @@ _SPARSE_ATTENTION_MIN_ROWS = 512
 # Unsharded attending graphs with at least this many rows stage host-resident history
 # before attention; smaller ones read their selected host rows in place.
 _STAGED_HISTORY_MIN_ROWS = 1024
+# Maximum per-request query width covered by unique selected-row host KV staging.
+_MAX_SELECTED_ROW_STAGING_WIDTH = 6
 
 # Prefill chunks of at least this width use KV-only / index-K-only weight slices and K-only MRoPE
 # under cache_only=True. Speculative verification absorption runs at <= 128 tokens and keeps full
@@ -597,6 +600,29 @@ class PreparedAttention:
                 history_staging, metadata.main_block_table, (state.main_k_cache, state.main_v_cache),
                 requests=metadata.request_ids, lengths=metadata.sequence_lengths,
                 prefilling=metadata.is_prefilling)
+        # For sparse decode / MTP verification graphs, stage only deduplicated selected host
+        # rows per request inside the same HistoryStaging VRAM arena.
+        self.selected_row_staging = None
+        if (history_staging is not None and not cache_only and not use_sharded
+                and self.tokens < _STAGED_HISTORY_MIN_ROWS
+                and state.main_k_cache.dtype == torch.float8_e4m3fn
+                and self.kv_heads == 2
+                and state.main_k_cache.shape[1] == 64
+                and state.main_k_cache.shape[3] == 256):
+            max_width = min(self.tokens, _MAX_SELECTED_ROW_STAGING_WIDTH)
+            pages_per_req = (max_width * 2051 + 63) // 64
+            if (self.tokens <= batch * max_width
+                    and history_staging.pages >= batch * pages_per_req
+                    and pages_per_req * 64 <= 12352):
+                self.selected_row_staging = PreparedSelectedRowStaging(
+                    history_staging,
+                    batch=batch,
+                    table_width=table_width,
+                    tokens=self.tokens,
+                    k_sel=2051,
+                    staging_pages_per_req=pages_per_req,
+                    device=source.device,
+                )
         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
                       and workspace is projection_workspace
                       and ParallelProjections.supports(
@@ -637,6 +663,9 @@ class PreparedAttention:
         self.concurrent = (ConcurrentAttention(self, session=session, workspace=workspace)
                            if not use_sharded and not self.accepts_input_encoded and concurrent and workspace.overlap
                            else None)
+        # Disable selected-row staging when SM103 Triton sparse attention handles attention.
+        if self.sparse is not None:
+            self.selected_row_staging = None
 
     def dynamic(self) -> dict:
         return {"query": self.scratch.query, "index_query": self.index_query,

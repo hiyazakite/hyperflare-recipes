@@ -29,6 +29,7 @@ from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.staged_history import PreparedHistoryStaging
+from hyperflare_recipes.components.selected_row_staging import PreparedMQASelectedRowStaging
 from hyperflare_recipes.components.selected_attention import (
     PreparedSelectedAttention,
     metadata_tensor,
@@ -1207,19 +1208,59 @@ class PreparedSparseMQA:
             self.history_staging = PreparedHistoryStaging(
                 cache.staging, metadata.page_table, cache.staged_planes(), positions=metadata.positions
             )
+        self.selected_row_staging: PreparedMQASelectedRowStaging | None = None
+        if (
+            context is None
+            and mode != "prefill"
+            and cache.staging is not None
+            and cache.fp8_kv_cache
+            and cache.key_scales is not None
+            and cache.value_scales is not None
+            and cache.key_cache.dtype == torch.float8_e4m3fn
+            and cache.key_cache.shape[1] == 64
+            and cache.key_cache.shape[2] == 1
+            and cache.key_cache.shape[3] == 256
+            and cache.key_scales.dtype == torch.float32
+            and cache.key_scales.shape[3] == 2
+            and self.tokens <= 64
+        ):
+            batch = int(metadata.page_table.shape[0])
+            k_sel = int(decl_selected.shape[-1])
+            max_width = min(self.tokens, 8)
+            pages_per_req = min(192, (max_width * k_sel + 63) // 64)
+            if self.tokens <= batch * max_width and cache.staging.pages >= batch * pages_per_req:
+                self.selected_row_staging = PreparedMQASelectedRowStaging(
+                    cache.staging,
+                    batch=batch,
+                    table_width=int(metadata.page_table.shape[1]),
+                    tokens=self.tokens,
+                    k_sel=k_sel,
+                    staging_pages_per_req=pages_per_req,
+                    device=self.device,
+                )
         self.attention: PreparedSelectedAttention | None = None
         self.dcp_slices: tuple[tuple[int, int, int, PreparedAllGather, PreparedSelectedAttention, PreparedLseReduceScatter], ...] = ()
         self._dcp_pipeline_tasks: tuple[tuple[side_streams.Task, side_streams.Task], ...] = ()
         self._dcp_pipelined = False
         if context is None:
+            attn_page_table = (
+                self.selected_row_staging.staged_block_table
+                if self.selected_row_staging is not None
+                else (metadata.page_table if self.history_staging is None else self.history_staging.staged)
+            )
+            attn_selected_decl = (
+                self.selected_row_staging.staged_selected_positions
+                if self.selected_row_staging is not None
+                else decl_selected
+            )
             self.attention = PreparedSelectedAttention(
                 scratch.query,
                 cache.key_cache,
                 cache.value_cache,
-                metadata.page_table if self.history_staging is None else self.history_staging.staged,
+                attn_page_table,
                 metadata.request_ids,
                 metadata.positions,
-                decl_selected,
+                attn_selected_decl,
                 scratch.attn_out,
                 key_scales=cache.key_scales,
                 value_scales=cache.value_scales,
@@ -1480,12 +1521,25 @@ class PreparedSparseMQA:
             query = qkv[:, : self.q_size].contiguous().view(self.tokens, self.local_q_heads, self.head_dim)
             if self.context is None:
                 assert self.attention is not None
-                pages = (
-                    self.history_staging()
-                    if self.history_staging is not None and meta is self.metadata
-                    else meta.page_table
-                )
-                attn_out = self.attention(query, pages, meta.request_ids, meta.positions, selected)
+                if self.selected_row_staging is not None:
+                    pages, attn_selected = self.selected_row_staging(
+                        self.cache.key_cache,
+                        self.cache.value_cache,
+                        self.cache.key_scales,
+                        self.cache.value_scales,
+                        meta.page_table,
+                        selected,
+                        meta.request_ids,
+                        meta.positions,
+                    )
+                else:
+                    pages = (
+                        self.history_staging()
+                        if self.history_staging is not None and meta is self.metadata
+                        else meta.page_table
+                    )
+                    attn_selected = selected
+                attn_out = self.attention(query, pages, meta.request_ids, meta.positions, attn_selected)
             else:
                 local_pos = (
                     meta.local_positions
@@ -1649,7 +1703,18 @@ class PreparedSparseMQA:
         self.last_selected_positions = selected
         if self.context is None:
             assert self.attention is not None
-            if self.history_staging is not None:
+            if self.selected_row_staging is not None:
+                self.selected_row_staging(
+                    self.cache.key_cache,
+                    self.cache.value_cache,
+                    self.cache.key_scales,
+                    self.cache.value_scales,
+                    meta.page_table,
+                    selected,
+                    meta.request_ids,
+                    meta.positions,
+                )
+            elif self.history_staging is not None:
                 self.history_staging()
             self.attention()
         else:

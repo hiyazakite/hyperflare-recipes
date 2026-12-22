@@ -8,6 +8,7 @@ import weakref
 
 import torch
 from b12x.attention import qsa
+from flashinfer.experimental.b12x.attention.qsa._contract import _run_attention
 
 from hyperflare_recipes.components.linear import (
     _parallel_mx_projections,
@@ -44,6 +45,7 @@ class FunctionalQSA:
         self.read_names = tuple(name for name in attention.binding_kwargs if name not in _MUTABLE_BINDING_FIELDS)
         self.cache_only = attention.cache_only
         self.selection_only = attention.sparse is not None
+        self.selected_row_staging = getattr(attention, "selected_row_staging", None)
         self.handle = next(_HANDLES)
         _CONTEXTS[self.handle] = self
 
@@ -56,9 +58,31 @@ class FunctionalQSA:
         count = len(self.read_names)
         bindings = dict(zip(self.read_names, reads[:count], strict=True))
         bindings.update(zip(_MUTABLE_BINDING_FIELDS, writes, strict=True))
+        dyn = dict(zip(_DYNAMIC_FIELDS, reads[count:], strict=True))
         binding = qsa.bind(self.plan, scratch=workspace, **bindings)
-        qsa.run(binding, **dict(zip(_DYNAMIC_FIELDS, reads[count:], strict=True)),
-                selection_only=self.selection_only, cache_only=self.cache_only)
+        if self.selected_row_staging is not None and not self.selection_only and not self.cache_only:
+            qsa.run(binding, **dyn, selection_only=True, cache_only=False)
+            staged_bt, staged_sel = self.selected_row_staging(
+                bindings["main_k_cache"],
+                bindings["main_v_cache"],
+                bindings["main_block_table"],
+                bindings["selected_positions"],
+                dyn["query_positions"],
+                dyn["query_start_loc"],
+            )
+            staged_binding = qsa.bind(
+                self.plan,
+                scratch=workspace,
+                **{**bindings, "main_block_table": staged_bt, "selected_positions": staged_sel},
+            )
+            _run_attention(
+                staged_binding,
+                query=dyn["query"],
+                request_ids=dyn["request_ids"],
+                query_positions=dyn["query_positions"],
+            )
+            return
+        qsa.run(binding, **dyn, selection_only=self.selection_only, cache_only=self.cache_only)
 
 
 class ConcurrentAttention:
@@ -163,10 +187,41 @@ class ConcurrentAttention:
         count = len(self.read_names)
         bindings = dict(zip(self.read_names, reads[:count], strict=True))
         bindings.update(zip(_MUTABLE_BINDING_FIELDS, writes, strict=True))
+        dynamic = dict(zip(self.dynamic_names, reads[count:count + len(self.dynamic_names)], strict=True))
+        selected_row_staging = getattr(self.attention, "selected_row_staging", None)
+        if selected_row_staging is not None:
+            # Run selection_only=True on the auxiliary stream to preserve QKV/selector
+            # overlap, then join back to the calling stream before staging and attention.
+            current = torch.cuda.current_stream(workspace.device)
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                sel_binding = qsa.bind(self.attention.plan, scratch=workspace, **bindings)
+                qsa.run(sel_binding, **dynamic, selection_only=True)
+            self.done.record(self.stream)
+            current.wait_event(self.done)
+            staged_bt, staged_sel = selected_row_staging(
+                bindings["main_k_cache"],
+                bindings["main_v_cache"],
+                bindings["main_block_table"],
+                bindings["selected_positions"],
+                dynamic["query_positions"],
+                dynamic["query_start_loc"],
+            )
+            staged_binding = qsa.bind(
+                self.attention.plan,
+                scratch=workspace,
+                **{**bindings, "main_block_table": staged_bt, "selected_positions": staged_sel},
+            )
+            _run_attention(
+                staged_binding,
+                query=dynamic["query"],
+                request_ids=dynamic["request_ids"],
+                query_positions=dynamic["query_positions"],
+            )
+            return
         binding = qsa.bind(self.attention.plan, scratch=workspace, **bindings,
                            selection_stream=self.stream, selection_done=self.done)
         # Compiled metadata can be materialized after the projection-stream fork.
         self.stream.wait_stream(torch.cuda.current_stream(workspace.device))
         self.ready.record(self.stream)
-        dynamic = reads[count:count + len(self.dynamic_names)]
-        qsa.run(binding, **dict(zip(self.dynamic_names, dynamic, strict=True)), index_ready=self.ready)
+        qsa.run(binding, **dynamic, index_ready=self.ready)

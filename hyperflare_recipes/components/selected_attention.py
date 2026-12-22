@@ -4,6 +4,7 @@
 """Prepared b12x paged GQA over caller-selected logical token positions."""
 
 from dataclasses import dataclass, replace
+import inspect
 
 import torch
 from b12x.attention import paged
@@ -137,11 +138,14 @@ def _direct_tactics(query):
     return tactics + ((1, 2, True),) if query.supports_fp8_direct else tactics
 
 
+_SUPPORTS_DIRECT_OVERRIDE = "direct" in inspect.signature(launch_sparse_paged_gqa).parameters
+
+
 def _tactics(query):
     if query.direct:
         return _direct_tactics(query)
     tactics = tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
-    return tactics + _direct_tactics(query) if query.allows_direct else tactics
+    return tactics + _direct_tactics(query) if (_SUPPORTS_DIRECT_OVERRIDE and query.allows_direct) else tactics
 
 
 CONTRACT = native_contract(
@@ -193,12 +197,14 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
     k_descale = None if key_scales is not None else descale
     v_descale = None if value_scales is not None else descale
     lse_kwargs = {"output_lse": output_lse} if output_lse is not None else {}
+    direct_kwargs = {"direct": is_direct} if _SUPPORTS_DIRECT_OVERRIDE else {}
     launch_sparse_paged_gqa(query=query, key_cache=key, value_cache=value, block_table=pages,
         request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
         partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
         splits=splits, direct_kv_warps=warps, selected_forward_fp8=selected_forward_fp8,
-        direct=is_direct, output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
-        key_scales=key_scales, value_scales=value_scales, _prepared=state.programs, **lse_kwargs)
+        output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
+        key_scales=key_scales, value_scales=value_scales, _prepared=state.programs,
+        **direct_kwargs, **lse_kwargs)
 
 
 @torch.library.custom_op("flare::selected_gqa", mutates_args=("output", "output_lse", "scratch"))

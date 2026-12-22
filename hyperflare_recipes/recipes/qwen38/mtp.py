@@ -170,7 +170,8 @@ class PreparedMTP:
     def __init__(self, weights: MTPWeights, scratch: MTPScratch, token_ids, target_hidden,
                  qsa_state, metadata, rotary, workspace: ScratchArena, *, output_indices,
                  session, name: str, draft_tokens: int = 7, max_cache_pages=None, cache_only: bool = False,
-                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None):
+                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None,
+                 history_staging=None):
         tokens, device = scratch.residual.shape[0], scratch.residual.device
         residual_width = scratch.residual.shape[1]
         if (target_hidden.shape != (tokens, residual_width) or target_hidden.dtype != torch.bfloat16
@@ -204,7 +205,7 @@ class PreparedMTP:
         self.attention = PreparedAttention(layer.self_attn, weights.attention, source, scratch.qsa,
             qsa_state, metadata, rotary, session=session, name=f"{name}.qsa", draft_tokens=draft_tokens,
             workspace=workspace, projection_workspace=workspace, max_cache_pages=max_cache_pages,
-            cache_only=cache_only)
+            cache_only=cache_only, history_staging=history_staging)
         if cache_only:
             return
         self.mlp_hc = PreparedHyperconnection(layer.mlp_hyper_connection, scratch.hyperconnection,
