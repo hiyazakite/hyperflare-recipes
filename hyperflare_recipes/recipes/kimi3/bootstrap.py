@@ -4,6 +4,7 @@
 
 """Prepare Kimi K3 text and image graphs with tensor-parallel decoder storage."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 import hashlib
 import json
@@ -41,6 +42,7 @@ from hyperflare_recipes.components.head_exchange import create_head_exchange
 from .routing import create_route_runtime
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
@@ -358,6 +360,25 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
                  enabled=True, packed_tokens=packed)
         gc.collect()
         torch.cuda.empty_cache()
+
+
+@contextmanager
+def _defer_tuning_storage(deferred_pool, *, device, session, grammar_delivery, tiered):
+    """Restore vision storage even if draining failed tuning work raises."""
+    deferred_pool.release_backing()
+    try:
+        yield
+    except BaseException as error:
+        try:
+            _close_failed_preparation({}, device=device, grammar_delivery=grammar_delivery, tiered=tiered, session=session)
+        finally:
+            try:
+                deferred_pool.materialize()
+            except BaseException as cleanup:
+                error.add_note(f"Vision storage restoration failed: {cleanup!r}")
+        raise
+    else:
+        deferred_pool.materialize()
 
 
 @torch.no_grad()
@@ -726,8 +747,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
              + len(config.speculative_round_shapes) + len(patches))
     if config.benchmark_selection is not None:
         count = prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + len(batch_sizes) + len(config.speculative_round_shapes)
-    deferred_pool.release_backing()
-    try:
+    with _defer_tuning_storage(
+        deferred_pool, device=device, session=session, grammar_delivery=grammar_delivery, tiered=tiered,
+    ):
         with phase(progress, "Construct graph catalog", total=count) as stage:
             def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0):
                 if kind == "scored_prefill":
@@ -842,16 +864,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
         gc.collect()
         torch.cuda.empty_cache()
-    except BaseException as error:
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        try:
-            deferred_pool.materialize()
-        except BaseException as cleanup:
-            error.add_note(f"Vision storage restoration failed: {cleanup!r}")
-        raise
-    else:
-        deferred_pool.materialize()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if config.compile_decoder:
         deferred_pool.release_backing()
@@ -868,6 +880,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
+    graphs = {}
     try:
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
             stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
@@ -883,9 +896,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             serving_graph_names=tuple(graphs.keys()),
         )
     except BaseException:
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        tiered.close()
+        _close_failed_preparation(graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered, session=session)
         raise
     finally:
         deferred_pool.materialize()
@@ -985,3 +996,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                    vision_inputs, vision_prefill, vision_state, deferred_pool,
                    speculation, context_collective, markov_collective, latent_runtimes,
                    draft_context_collective, convolution_collective, *tiered.resources()))
+
+
+def _close_failed_preparation(graphs, *, device, grammar_delivery, tiered, session=None):
+    reset_failed_preparation_graphs(graphs, device=device, owners=(grammar_delivery, tiered, session))
+    if grammar_delivery is not None:
+        grammar_delivery.close()
+    tiered.close()

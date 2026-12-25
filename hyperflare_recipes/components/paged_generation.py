@@ -4,6 +4,7 @@
 
 """Collective text execution and request completion."""
 
+from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
@@ -75,11 +76,15 @@ class PreparedGeneration:
                 name=name + ".context",
                 workspace=workspace,
             )
-        self.compilation_variant = (
+        base_variant = (
             ("sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample")
             if self.sample
             else ("record_context" if self.context is not None else "record")
         )
+        head = getattr(decoder, "head", None)
+        if head is None:
+            head = getattr(decoder, "lm_head", None)
+        self.compilation_variant = with_bf12_csr_compilation_variant(base_variant, head)
         decoder.release_outputs()
         self.validation.functional(session=session)
         if self.context is not None:

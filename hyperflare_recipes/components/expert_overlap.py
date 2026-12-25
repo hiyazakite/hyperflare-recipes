@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import gc
 import hashlib
 import json
 from contextlib import nullcontext
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from b12x.preparation import PreparedCall, is_composite_plan
+from b12x.preparation import PreparedCall, get_active_sm_count, is_composite_plan
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
@@ -1487,12 +1488,7 @@ def active_sm_count_for_device(device) -> int:
     dev = torch.device(device)
     if dev.type != "cuda":
         return 1
-    import b12x
-
-    getter = getattr(b12x, "get_active_sm_count", None)
-    if getter is None:
-        from b12x._lib.utils.device import get_active_sm_count as getter
-    return int(getter(dev))
+    return int(get_active_sm_count(dev))
 
 
 def session_autotune_enabled(session) -> bool:
@@ -2270,6 +2266,9 @@ def select_shared_expert_schedule(
         compiled.clear()
         forwards.clear()
         expected_outputs.clear()
+        if owns_compiled and is_cuda:
+            gc.collect()
+            torch.cuda.empty_cache()
 
     record = dict(chosen)
     session_cache[cache_key] = record
@@ -2317,6 +2316,12 @@ class SharedExpertScheduleTuning:
     def update_key(self, entry: _ScheduleTargetEntry, *, key: SharedExpertScheduleKey) -> None:
         _validate_schedule_candidates(key, entry.default_schedule, None)
         entry.key = key
+
+    def bind_defaults(self) -> None:
+        """Bind each target's default without building trials or inspecting child plans."""
+        for entry in self._entries:
+            entry.apply_schedule(entry.default_schedule)
+        self._entries.clear()
 
     def _grouped_entries(
         self,
@@ -2523,6 +2528,9 @@ class SharedExpertScheduleTuning:
                         entry.apply_schedule(str(chosen["implementation"]))
                     report.append({"geometry": key.to_geometry(), "targets": len(entries), **chosen})
         finally:
+            used_cuda = any(device.type == "cuda" for device in by_device_forwards) or any(
+                device.type == "cuda" for device in captured_by_device
+            )
             for device, (dev_graphs, dev_compiled) in captured_by_device.items():
                 if dev_graphs:
                     reset_captured_graphs(
@@ -2530,6 +2538,19 @@ class SharedExpertScheduleTuning:
                     )
                 for forward in dev_compiled.values():
                     forward.retire_after_capture()
+            captured_by_device.clear()
+            by_device_forwards.clear()
+            by_device_signatures.clear()
+            prepared_groups.clear()
+            dev_graphs = None
+            dev_compiled = None
+            group_graphs = None
+            group_compiled = None
+            forward = None
+            trial = None
+            gc.collect()
+            if used_cuda:
+                torch.cuda.empty_cache()
         return report
 
 
@@ -2587,6 +2608,13 @@ def has_shared_expert_schedule_targets(session) -> bool:
         return False
     registry = _session_schedule_registry(session, create=False)
     return bool(registry)
+
+
+def bind_default_shared_expert_schedules(session) -> None:
+    """Drain schedule targets when preparation skips forward compilation."""
+    registry = _session_schedule_registry(session, create=False)
+    if registry is not None:
+        registry.bind_defaults()
 
 
 def tune_shared_expert_schedules(

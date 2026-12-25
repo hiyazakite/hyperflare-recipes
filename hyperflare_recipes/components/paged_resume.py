@@ -11,6 +11,7 @@ from hyperflare_recipes.components.grammar_delivery import resolve_grammar_deliv
 from hyperflare_recipes.components.resume import PreparedResumeState
 from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
+from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
 
@@ -97,8 +98,9 @@ class PreparedResume:
         self.validation.functional(session=session)
         self.state.functional()
         self.local_logits = self.logits = None
-        self.compilation_variant = (
-            "sample.g" if self.grammar_delivery is not None else "sample"
+        self.compilation_variant = with_bf12_csr_compilation_variant(
+            "sample.g" if self.grammar_delivery is not None else "sample",
+            weights.head,
         )
 
     def __call__(self):

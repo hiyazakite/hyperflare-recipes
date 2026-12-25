@@ -329,7 +329,6 @@ class PreparedDecoder:
         self.mode = mode
         self.auxiliary = None
         self.vision = vision if mode == "prefill" else None
-        self.image_token = None if self.vision is None else self.vision.image_token
         config = weights.config
         self.config = config
         self.eps = config.rms_norm_eps
@@ -401,7 +400,7 @@ class PreparedDecoder:
                     cache_metadata=self.cache_metadata,
                     unit_scale=unit_scale,
                     k_descale=descale,
-                    image_token=self.image_token,
+                    image_token=self.image_attention_token,
                 )
             )
 
@@ -439,6 +438,12 @@ class PreparedDecoder:
         self.metadata = self.cache_metadata = None
         self.ple_token_ids = self.ple_tok_raw = self.ple_proj_raw = None
 
+    @property
+    def image_attention_token(self) -> int | None:
+        if self.vision is not None and self.config.text.get("use_bidirectional_attention") == "vision":
+            return self.vision.image_token
+        return None
+
     def release_outputs(self):
         self.scratch = None
 
@@ -461,15 +466,25 @@ class PreparedDecoder:
         vision = self.vision
         if vision is not None:
             vision.inject(m, hidden)
+        if self.image_attention_token is not None:
             staged_positions, staged_image_span_end, row_request = staged_image_sliding_spans(
                 m.token_ids, m.positions, m.starts, m.query_start_loc,
-                self.image_token, self.config.sliding_window,
+                self.image_attention_token, self.config.sliding_window,
             )
 
         ple_inputs = None
         if self.ple_embedding is not None:
-            valid_ple = (m.token_ids >= 0) & (m.token_ids < self.config.ple_vocabulary)
-            ple_ids = torch.where(valid_ple, m.token_ids, 0)
+            ple_ids = m.token_ids
+            if vision is not None:
+                # Image rows project the injected features but use the pad token for PLE identity.
+                pad_token_id = self.config.text.get("pad_token_id")
+                ple_ids = torch.where(
+                    ple_ids == vision.image_token,
+                    0 if pad_token_id is None else pad_token_id,
+                    ple_ids,
+                )
+            valid_ple = (ple_ids >= 0) & (ple_ids < self.config.ple_vocabulary)
+            ple_ids = torch.where(valid_ple, ple_ids, 0)
             ple_tok = (self.ple_embedding(token_ids=ple_ids, num_rows=m.live_counts[:1]) * self.ple_embed_scale).view(
                 tokens, self.config.num_layers, self.config.ple_dim
             )

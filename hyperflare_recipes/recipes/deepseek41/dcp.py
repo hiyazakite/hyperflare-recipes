@@ -25,8 +25,8 @@ block-expansion helpers, and runtime operators across ``D`` in ``{2, 3, 4}`` ran
   index prefill reconstruction (AoS 288 B/rec NVFP4 latents and planar SoA
   68 B/rec MXFP4 index pages).
 
-Planned recipe integration (designed, not yet wired into CLI/pool/bootstrap/
-attention/decoder in this PR): wiring ``DCPContext`` and these operators across
+Recipe integration wires ``DCPContext`` and these operators end-to-end across
+CLI/policy/contract/bootstrap, attention, decoder, and staged compilation for
 the 38 MLA consumer layers, 4 KV-source layers (L2, L8, L14 at ``ratio=2``; L20
 at ``ratio=1``), and 8 index-source layers (L2, L8, L14, L20, L24, L28, L32, L36).
 """
@@ -56,7 +56,11 @@ from hyperflare_recipes.components.collectives import (
 from .pool import (
     COMPRESSED_RECORD_BYTES as NVFP4_LATENT_RECORD_BYTES,
     INDEX_RECORD_BYTES,
-    PAGE_TOKENS as LOCAL_PAGE_TOKENS,
+)
+from .tp3_policy import (
+    LOCAL_PAGE_TOKENS,
+    SUPPORTED_DCP_DEGREES,
+    dcp_page_tokens as page_tokens_for_dcp,
 )
 
 
@@ -207,6 +211,11 @@ DCP_BLOCK_TOPK = 2048
 DCP_BLOCK_SIZE = 8
 DCP_GROUP_BLOCKS = GROUP_TOKENS // DCP_BLOCK_SIZE  # 2 aligned 8-record blocks per chunk
 DCP_GATHER_INDEXED_PAGE_SIZE = 64
+DCP_GATHER_MAX_ROWS = 64  # decode/verify max batch <= 64 -> 64*512*288 = 9.0 MiB/slot (2 slots = 18 MiB)
+DCP_PREFILL_TILE_ROWS = 64  # non-RSA DCP prefill MLA gather tile height (matches max_gather_rows=64)
+DCP_IQ_GATHER_MAX_SHARD_ROWS = 1024  # max shard rows/rank for dedicated RSA dcp_iq_gather DMA channel
+DCP_RSA_TILE_ROWS = 16  # RSA non-recon DCP gather tile height (matches 16-row decode-style tile)
+DCP_RECON_MIN_TOKENS = 512  # minimum prefill tokens to amortize Active-KV reconstruction over tiled gather
 INDEX_DATA_BYTES = 64
 INDEX_SCALE_BYTES = 4
 DCP_RECON_R1_MAX_SUPERPAGES = 683  # ceil(262144 / 384) = 683 -> 262,272 tokens (~72.04 MiB latent at r=1)
@@ -225,7 +234,7 @@ def _require_b12x_kv_gather():
     except ImportError as exc:
         raise RuntimeError(
             "DeepSeek V4.1 DCP KV gather requires b12x.comm.pcie.pcie_dcp_kv_gather "
-            "(local-inference-lab/flashinfer#581)"
+            "from local-inference-lab/flashinfer@main"
         ) from exc
     return pcie_dcp_kv_gather
 
@@ -290,9 +299,6 @@ def dcp_recon_index_pages(max_superpages: int, world_size: int) -> int:
     return mp * w
 
 
-SUPPORTED_DCP_DEGREES = (2, 3, 4)
-
-
 def dcp_recon_r1_max_superpages(dcp_degree: int) -> int:
     """Return max superpages for ratio=1 active-KV reconstruction (~72 MiB latent, ~262K ctx)."""
     degree = int(dcp_degree)
@@ -303,14 +309,6 @@ def dcp_recon_r1_max_superpages(dcp_degree: int) -> int:
     if degree == 4:
         return 512  # 512 * 512 = 262,144 tokens (72 MiB latent)
     raise ValueError(f"unsupported DCP degree for r=1 prefill reconstruction: {dcp_degree!r} (expected 2, 3, or 4)")
-
-
-def page_tokens_for_dcp(dcp_degree: int) -> int:
-    """Return logical superpage token span: 128 when DCP=1, or 128 * dcp_degree for DCP in (2, 3, 4)."""
-    degree = int(dcp_degree)
-    if degree != 1 and degree not in SUPPORTED_DCP_DEGREES:
-        raise ValueError(f"DeepSeek V4.1 DCP degree must be 1, 2, 3, or 4, got {dcp_degree!r}")
-    return LOCAL_PAGE_TOKENS * degree
 
 
 def align_dcp_context(context: int, page_tokens: int) -> int:
@@ -972,7 +970,7 @@ class PreparedDCPKVGather:
     ) -> None:
         if runtime is None:
             raise RuntimeError(
-                "PreparedDCPKVGather requires a PCIeDCPKVGather runtime (local-inference-lab/flashinfer#581)"
+                "PreparedDCPKVGather requires a PCIeDCPKVGather runtime from local-inference-lab/flashinfer@main"
             )
         if slot not in (0, 1):
             raise ValueError(f"ping-pong slot must be 0 or 1, got {slot!r}")
@@ -1501,7 +1499,7 @@ class PreparedDCPKVReconstruct:
     """Dynamic SM-P2P active-KV / planar-index reconstructor for ``C=1`` DCP in ``{2, 3, 4}`` prefill.
 
     Exchanges active superpages across ranks via ``PCIeDCPKVReconstruct``
-    (``DYNAMIC_DCP_KV_RECONSTRUCT=True``, ``local-inference-lab/flashinfer#580``)
+    (``DYNAMIC_DCP_KV_RECONSTRUCT=True``, ``local-inference-lab/flashinfer@main``)
     and un-interleaves ``GROUP_TOKENS=16`` chunks directly into a flat linear
     ``pool0`` buffer for untiled ``PreparedCompressedMLA`` / local
     ``PreparedMXFP4Indexer``.
@@ -1554,7 +1552,7 @@ class PreparedDCPKVReconstruct:
         if not bool(getattr(runtime, "DYNAMIC_DCP_KV_RECONSTRUCT", False)):
             raise ValueError(
                 "PreparedDCPKVReconstruct requires a dynamic SM-P2P runtime "
-                "(DYNAMIC_DCP_KV_RECONSTRUCT=True, local-inference-lab/flashinfer#580)"
+                "(DYNAMIC_DCP_KV_RECONSTRUCT=True, local-inference-lab/flashinfer@main)"
             )
         if not callable(getattr(runtime, "reconstruct", None)):
             raise ValueError(
@@ -1875,9 +1873,14 @@ __all__ = [
     "DCP_BLOCK_SIZE",
     "DCP_BLOCK_TOPK",
     "DCP_GATHER_INDEXED_PAGE_SIZE",
+    "DCP_GATHER_MAX_ROWS",
     "DCP_GROUP_BLOCKS",
+    "DCP_IQ_GATHER_MAX_SHARD_ROWS",
+    "DCP_PREFILL_TILE_ROWS",
     "DCP_RECON_MAX_CHUNK_BYTES",
+    "DCP_RECON_MIN_TOKENS",
     "DCP_RECON_R1_MAX_SUPERPAGES",
+    "DCP_RSA_TILE_ROWS",
     "DCP_TOPK",
     "GROUP_TOKENS",
     "INDEX_DATA_BYTES",

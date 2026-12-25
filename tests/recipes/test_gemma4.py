@@ -47,6 +47,26 @@ def _rope_params():
     }
 
 
+def _vision_raw(*, clipped):
+    return {
+        "model_type": "gemma4_vision",
+        "hidden_size": 768 if clipped else 1152,
+        "num_attention_heads": 12 if clipped else 16,
+        "num_key_value_heads": 12 if clipped else 16,
+        "head_dim": 64 if clipped else 72,
+        "intermediate_size": 3072 if clipped else 4304,
+        "num_hidden_layers": 16 if clipped else 27,
+        "patch_size": 16,
+        "pooling_kernel_size": 3,
+        "position_embedding_size": 10240,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 100.0},
+        "attention_bias": False,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "standardize": not clipped,
+        "use_clipped_linears": clipped,
+    }
+
+
 def _e2b_raw():
     layer_types = ["full_attention" if (i + 1) % 5 == 0 else "sliding_attention" for i in range(35)]
     return {
@@ -1094,6 +1114,69 @@ def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
 
     assert len(seen_verify_kwargs) == 2
     assert all(kw.get("consume_inputs") is True for kw in seen_verify_kwargs)
+
+
+@pytest.mark.parametrize("alias,raw_factory,text_bytes", [
+    ("gemma-4-e2b", _e2b_raw, 9_257_138_758),
+    ("gemma-4-e4b", _e4b_raw, 14_926_026_836),
+    ("gemma-4-e4b-nvfp4", _e4b_raw, 7_152_144_372),
+])
+def test_clipped_vision_planning_and_replacement_bytes(tmp_path, alias, raw_factory, text_bytes):
+    from ignition.cli import parse_args
+    from ignition.cli.preparation import resolve_parameters
+
+    from hyperflare_recipes.recipes.gemma4.config import (
+        VISION_FEATURES,
+        VISION_UPLOAD_BYTES,
+        vision_tower_bytes,
+    )
+
+    model = resolve(alias)
+    checkpoint = model.checkpoint
+    raw = raw_factory()
+    raw["vision_config"] = _vision_raw(clipped=True)
+    hidden = raw["text_config"]["hidden_size"]
+    weights = 334_730_112 + hidden * 768 * 2
+    assert vision_tower_bytes(hidden, vision_hidden=768) == weights
+    assert checkpoint.device_bytes == text_bytes + checkpoint.draft_bytes
+    slot = VISION_FEATURES * hidden * 2
+    for ranks in (checkpoint.ranks, checkpoint.plain_ranks):
+        for tp in (1, 2, 4):
+            assert ranks[tp].vision_bytes == weights + VISION_UPLOAD_BYTES
+            assert ranks[tp].vision_slot_bytes == slot
+
+    gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
+
+    def fit(*flags):
+        args = parse_args(["export", alias, *flags], recipes=(RECIPE,))
+        params = resolve_parameters(model, args)
+        return planning.fit(RECIPE, checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+
+    text = fit("--language-model-only")
+    vision = fit("--image-concurrency", "2")
+    assert text.fits and text.language_model_only and text.image_concurrency == 0
+    assert vision.fits and not vision.language_model_only and vision.image_concurrency == 2
+    assert vision.weights_bytes == text.weights_bytes
+    assert vision.graph_bytes - text.graph_bytes == weights + VISION_UPLOAD_BYTES + 2 * slot
+    assert vision.pages < text.pages
+
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    replacement = replace(checkpoint, alias="custom", device_bytes=checkpoint.stored_bytes)
+    inspected = RECIPE.inspect_replacement(tmp_path, replacement)
+    assert inspected.ranks == inspected.plain_ranks == checkpoint.ranks
+    assert inspected.device_bytes == checkpoint.stored_bytes - weights + checkpoint.draft_bytes
+
+
+@pytest.mark.parametrize("alias", ["gemma-4-12b", "gemma-4-12b-nvfp4"])
+def test_unified_vision_has_no_resident_tower_or_feature_slots(tmp_path, alias):
+    checkpoint = resolve(alias).checkpoint
+    raw = _gemma4_12b_raw()
+    raw["vision_config"] = {"model_type": "gemma4_unified_vision"}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    inspected = RECIPE.inspect_replacement(tmp_path, replace(checkpoint, ranks={}, plain_ranks={}))
+    assert inspected.ranks == inspected.plain_ranks == checkpoint.ranks
+    assert inspected.device_bytes == checkpoint.device_bytes
+    assert all(cost.vision_bytes == cost.vision_slot_bytes == 0 for cost in inspected.ranks.values())
 
 
 def test_rank_costs_match_circular_pool_for_all_variants_and_tp():

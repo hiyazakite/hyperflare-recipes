@@ -13,7 +13,21 @@ from b12x.gemm import blockscaled
 from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession
 
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    bind_shared_expert_schedule,
+    build_moe_schedule_trial,
+    child_plans_digest,
+    collect_shared_expert_schedule_plans,
+    default_shared_expert_schedule,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+    weight_format_signature,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
@@ -441,11 +455,11 @@ class PreparedQwenMoe:
             encoded=None if dense_activation_mode == "a16" else shared_encoding,
             include_gate=not self._packed_router_gate, dense_activation_mode=dense_activation_mode)
         use_a4_prefill = bool(prefill and weights.experts_a4_prefill)
+        a4_prefill_terms = weights.experts_a4_prefill_terms if use_a4_prefill else None
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=use_a4_prefill,
-            a4_prefill_terms=weights.experts_a4_prefill_terms if use_a4_prefill else None,
-            reserve_sms=reserve_sms)
+            a4_prefill_terms=a4_prefill_terms, reserve_sms=reserve_sms)
         tokens = int(source.shape[0])
         self.supports_row_shard_a4 = bool(
             allow_row_shard_a4
@@ -478,20 +492,76 @@ class PreparedQwenMoe:
                     )
 
             register_finalizer(session, verify_prequant_a4)
+        self._tokens = tokens
+        self._device = source.device
+        self._prefill = bool(prefill)
+        self._has_num_valid_tokens = num_valid_tokens is not None
+        self._overlap_owner = None
+        self._schedule_eligible = False
+        self._schedule_handle = None
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
         self.concurrent_shared = None
-        if (shard_source is None and shared_encoding is None and source.shape[0] <= 256
+        if (shard_source is None and shared_encoding is None and tokens <= 256
                 and isinstance(workspace, ScratchArena)
                 and workspace is projection_workspace and workspace.overlap):
-            self.concurrent_shared = ConcurrentSharedExpert(self.shared,
+            self._overlap_owner = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.router_projection.plan, self.routing.plan, self.experts.plan),
                 gate_projection=self.shared.gate_projection, session=session, workspace=workspace)
+            self.concurrent_shared = self._overlap_owner
+            self._schedule_eligible = not any(
+                getattr(owner, "_is_offloaded_layer_scales", False)
+                or getattr(owner, "_is_tiered_routed_experts", False)
+                for owner in (weights.experts, self.experts)
+            )
+            sh_intermediate = int(scratch.shared.intermediate.shape[-1])
 
             def finalize_overlap():
-                self.concurrent_shared.defer_launch = (
-                    source.shape[0] <= 2
+                # The routed binding exists after plan selection and before functional cleanup.
+                default_defer = (
+                    tokens <= 2
                     and getattr(self.experts.binding, "implementation", None) == "micro"
                     and getattr(self.experts.binding, "nvfp4_decode_tc_launches", None) is None
                     and not getattr(self.experts, "_use_direct_pool_decode", False)
+                )
+                default_schedule = default_shared_expert_schedule(overlap=True, defer_launch=default_defer)
+                self._overlap_owner.set_schedule(default_schedule)
+                self.shared_expert_schedule = default_schedule
+                # TP scratch reconciliation can repeat arena finalizers for the same plans.
+                if (self._schedule_handle is not None or not self._schedule_eligible
+                        or not session_autotune_enabled(session)):
+                    return
+                key = make_shared_expert_schedule_key(
+                    hidden=self.hidden_size,
+                    sh_intermediate=sh_intermediate,
+                    rows=tokens,
+                    device=self._device,
+                    routed_signature={
+                        "recipe": "qwen38",
+                        "cls": "PreparedQwenMoe",
+                        "num_experts": self.num_experts,
+                        "top_k": self.top_k,
+                        "routed_intermediate": int(weights.experts.intermediate_size),
+                        "prefill": self._prefill,
+                        "a4_prefill": use_a4_prefill,
+                        "a4_prefill_terms": a4_prefill_terms,
+                        "reserve_sms": int(reserve_sms),
+                        "has_num_valid_tokens": self._has_num_valid_tokens,
+                        "packed_router_gate": self._packed_router_gate,
+                        "reduces_into_shared": bool(getattr(self.experts, "reduces_into_shared", False)),
+                        "default_defer": default_defer,
+                        "dense_activation_mode": dense_activation_mode,
+                        "experts_format": weight_format_signature(weights.experts),
+                        "shared_gate_up_format": weight_format_signature(weights.shared.gate_up),
+                        "shared_down_format": weight_format_signature(weights.shared.down),
+                        "router_dtype": str(weights.router.dtype),
+                        "gate_dtype": str(weights.shared.gate.dtype),
+                    },
+                )
+                self._schedule_handle = register_shared_expert_schedule_target(
+                    session, key=key, default_schedule=default_schedule,
+                    make_trial=self._build_schedule_trial,
+                    apply_schedule=self.apply_shared_expert_schedule,
+                    plan_signature=self._schedule_plan_digest,
                 )
 
             register_finalizer(session, finalize_overlap, workspace=workspace)
@@ -509,6 +579,38 @@ class PreparedQwenMoe:
         self.source = self.scratch = self.router_logits = self.router = None
         self.routed_output = self.output = None
         return self
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        """Bind the selected schedule before compiling serving forwards."""
+        bind_shared_expert_schedule(self, schedule)
+
+    def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
+        gate = self.shared.gate_projection
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_projection,
+            router_role="routing",
+            router=self.routing,
+            experts=self.experts,
+            shared=self.shared,
+            extra_projections=(("shared_gate", gate),) if gate is not None else (),
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        return build_moe_schedule_trial(
+            self, tokens=self._tokens, hidden=self.hidden_size, device=self._device,
+            plans=self._schedule_plans(), has_num_valid_tokens=self._has_num_valid_tokens,
+            signature_kind="prefill" if self._prefill else "decode",
+        )
+
+    def _run_schedule(self, source, *, schedule: str, num_valid_tokens=None):
+        """Run a candidate without changing the schedule bound to the serving forward."""
+        return self._functional(
+            source, schedule=schedule,
+            num_valid_tokens=num_valid_tokens if self._has_num_valid_tokens else None,
+        )
 
     def _project_router_logits(
         self,
@@ -573,16 +675,38 @@ class PreparedQwenMoe:
         routed = self.experts(source, route_ids, route_weights)
         return self.shared.finish_runtime(projected, gate, routed)
 
-    def _project_router_and_shared(
+    def parts_runtime(
         self,
         source: torch.Tensor,
         *,
         num_valid_tokens: torch.Tensor | None = None,
+        pending_pred_out: list | None = None,
         shared_encoded_bases=None,
-    ):
-        """Start shared-expert work (serial or overlapped), project router(+gate), and route."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(routed, shared_projected, shared_gate)`` before gated addition."""
+        if getattr(self.experts, "reduces_into_shared", False):
+            raise ValueError("parts_runtime requires separate routed and shared expert outputs")
+        return self._functional(
+            source, num_valid_tokens=num_valid_tokens, pending_pred_out=pending_pred_out,
+            shared_encoded_bases=shared_encoded_bases, return_parts=True,
+        )
+
+    def _functional(self, source, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None,
+                    shared_encoded_bases=None, return_parts=False, schedule=None):
+        overlap = self.concurrent_shared
+        launch = {}
+        if schedule is not None:
+            order = schedule_launch_order(schedule)
+            if order is None:
+                overlap = None
+            else:
+                overlap = self._overlap_owner
+                if overlap is None:
+                    raise ValueError(f"cannot run shared-expert schedule {schedule!r} without an overlap owner")
+                launch = {"launch_order": order}
+
         projected = gate = pending = None
-        if self.concurrent_shared is None:
+        if overlap is None:
             if self._packed_router_gate:
                 projected = (
                     self.shared.project_mlp_runtime(source)
@@ -596,65 +720,31 @@ class PreparedQwenMoe:
                     else self.shared.project_runtime(source, encoded_bases=shared_encoded_bases)
                 )
         else:
-            pending = self.concurrent_shared.start(source)
+            pending = overlap.start(source, **launch)
         logits, packed_gate = self._project_router_logits(source)
         if self._packed_router_gate:
             gate = packed_gate
-        routes = (self.routing(logits) if num_valid_tokens is None
-                  else self.routing(logits, num_valid_tokens=num_valid_tokens))
-        return routes, projected, gate, pending
-
-    def _finish_shared(self, projected, gate, pending, join_dependency):
-        if pending is None:
-            return projected, gate
-        projected = self.concurrent_shared.finish(pending, join_dependency)
-        if not self._packed_router_gate:
-            gate = pending.gate
-        return projected, gate
-
-    def parts_runtime(
-        self,
-        source: torch.Tensor,
-        *,
-        num_valid_tokens: torch.Tensor | None = None,
-        pending_pred_out: list | None = None,
-        shared_encoded_bases=None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(routed, shared_projected, shared_gate)`` before gated addition."""
-        if getattr(self.experts, "reduces_into_shared", False):
-            raise ValueError("parts_runtime requires separate routed and shared expert outputs")
-        routes, projected, gate, pending = self._project_router_and_shared(
-            source, num_valid_tokens=num_valid_tokens, shared_encoded_bases=shared_encoded_bases,
-        )
-        if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
-            routed, pred_tok = self.experts(
-                source, routes.ids, routes.weights,
-                num_valid_tokens=num_valid_tokens, defer_join=True,
-            )
-            pending_pred_out[0] = pred_tok
-        else:
-            routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
-        projected, gate = self._finish_shared(projected, gate, pending, routed)
-        return routed, projected, gate
-
-    def _functional(self, source, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None, shared_encoded_bases=None):
-        routes, projected, gate, pending = self._project_router_and_shared(
-            source, num_valid_tokens=num_valid_tokens, shared_encoded_bases=shared_encoded_bases,
-        )
+        valid = {} if num_valid_tokens is None else {"num_valid_tokens": num_valid_tokens}
+        routes = self.routing(logits, **valid)
+        staged = None
         if getattr(self.experts, "reduces_into_shared", False):
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
-            projected, gate = self._finish_shared(projected, gate, pending, staged.rows)
+            routed = staged.rows
+        elif pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
+            routed, pending_pred_out[0] = self.experts(
+                source, routes.ids, routes.weights, defer_join=True, **valid,
+            )
+        else:
+            routed = self.experts(source, routes.ids, routes.weights, **valid)
+        if pending is not None:
+            projected = overlap.finish(pending, routed, **launch)
+            if not self._packed_router_gate:
+                gate = pending.gate
+        if staged is not None:
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
-        if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
-            routed, pred_tok = self.experts(
-                source, routes.ids, routes.weights,
-                num_valid_tokens=num_valid_tokens, defer_join=True,
-            )
-            pending_pred_out[0] = pred_tok
-        else:
-            routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
-        projected, gate = self._finish_shared(projected, gate, pending, routed)
+        if return_parts:
+            return routed, projected, gate
         if not combine_output:
             return routed, self.shared.finish_runtime(projected, gate)
         return self.shared.finish_runtime(projected, gate, routed)

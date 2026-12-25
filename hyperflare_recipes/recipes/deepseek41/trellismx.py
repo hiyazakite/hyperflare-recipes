@@ -679,12 +679,14 @@ def load_trellismx_layer_payload(
     return cpu_tensors, metadata
 
 
-def ds41_inline_csf_options():
+def ds41_inline_csf_options(*, local_intermediate: int | None = None):
     from b12x.moe._shared.p8.options import GLM53_PER_EXPERT_SERVING_OPTIONS
 
+    aligned128 = True if local_intermediate is None else (int(local_intermediate) % 128 == 0)
     return dataclasses.replace(
         GLM53_PER_EXPERT_SERVING_OPTIONS,
-        csf_inline_scales=True,
+        csf_inline_scales=aligned128,
+        small_m_scheduler=aligned128,
     )
 
 
@@ -760,6 +762,7 @@ def load_ds41_trellis_experts(
 
     # Phase 1: Construct P8NativeTPMoE in an isolated per-layer transient pool, persist all fields
     # (including w13_stream/w2_stream) into CoreStorage, then release the transient pool immediately.
+    p8_options = ds41_inline_csf_options(local_intermediate=local_inter)
     with layer_transient_scope():
         runtime = P8NativeTPMoE(
             P8TensorSource(cpu_tensors, metadata),
@@ -771,7 +774,7 @@ def load_ds41_trellis_experts(
             hidden=hidden_size,
             intermediate=local_inter,
             swiglu_limit=float(swiglu_limit),
-            options=ds41_inline_csf_options(),
+            options=p8_options,
         )
         persist_p8_runtime_fields(runtime, include_streams=True)
         runtime.sidecar_manifest_sha256 = source.manifest_sha256

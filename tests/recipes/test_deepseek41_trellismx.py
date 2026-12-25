@@ -1384,7 +1384,7 @@ def test_load_ds41_trellis_experts_verify_sha256_contract(monkeypatch):
     monkeypatch.setattr(tmx_mod, "layer_transient_scope", contextlib.nullcontext)
     monkeypatch.setattr(tmx_mod, "persist_p8_runtime_fields", lambda rt, include_streams=True: None)
     monkeypatch.setattr(tmx_mod, "_persist_tiny_prepared_fields", lambda prep: prep)
-    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda *a, **kw: None)
 
     dummy_tensors = {"w13": torch.zeros((2,), dtype=torch.uint8)}
     for needs_reshard, meta, expected in (
@@ -1556,7 +1556,7 @@ def test_load_trellismx_layer_payload_releases_page_cache_on_integrated_gpu(tmp_
     monkeypatch.setattr(tmx_mod, "layer_transient_scope", contextlib.nullcontext)
     monkeypatch.setattr(tmx_mod, "persist_p8_runtime_fields", lambda rt, include_streams=True: None)
     monkeypatch.setattr(tmx_mod, "_persist_tiny_prepared_fields", lambda prep: prep)
-    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda *a, **kw: None)
 
     class _FakeDevTensor:
         def to(self, *, device):
@@ -1602,7 +1602,7 @@ def test_deepseek_weight_loader_releases_trellismx_page_cache_after_offload_inge
     p1 = src_tp2.root_dir / "layer-000-rank-1.safetensors"
 
     events: list[tuple[str, object]] = []
-    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda *a, **kw: None)
     monkeypatch.setattr(weights_mod, "_retain_wo_scale_rows", lambda: False)
     monkeypatch.setattr(weights_mod, "should_pack_unpadded_k64", lambda *_a, **_kw: False)
     monkeypatch.setattr(tmx_mod.gc, "collect", lambda: events.append(("gc_collect", None)) or 0)

@@ -6,15 +6,27 @@
   128-token pages, default concurrency 4 (max 64), 4,096-token prefill chunks,
   `--prompt-logprobs`, and
   `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)`:
-  - Vision enabled by default (`--image-concurrency` up to `max_concurrency`,
-    or `--language-model-only` to drop the vision tower and reclaim KV capacity):
-    `gemma-4-26b-a4b` (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB),
-    `gemma-4-31b` (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB).
-  - Text-only by default (16-layer clipped-linear `E2B`/`E4B` and unified `12B`
-    vision towers are not yet parameterized; `--image-concurrency` is rejected):
-    `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB), `gemma-4-e4b-nvfp4`
-    (`unsloth/`, 7.6 GiB), `gemma-4-12b` (22.3 GiB), `gemma-4-12b-nvfp4`
-    (`unsloth/`, 8.7 GiB).
+  - Vision enabled by default: `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b`
+    (14.9 GiB), `gemma-4-e4b-nvfp4` (`unsloth/`, 7.6 GiB), `gemma-4-26b-a4b`
+    (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB), `gemma-4-31b`
+    (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB). Set
+    `--image-concurrency` up to `max_concurrency` or use `--language-model-only`
+    to omit the tower and reclaim KV capacity.
+  - Text-only: `gemma-4-12b` (22.3 GiB) and `gemma-4-12b-nvfp4` (`unsloth/`,
+    8.7 GiB). The unified tower (`gemma4_unified_vision`) is not implemented;
+    these checkpoints reject `--image-concurrency`.
+- **Vision preparation:** E2B and E4B use a 16-block, 768-dimensional BF16
+  tower with checkpoint clipping bounds before and after each attention and
+  MLP projection. Pooled features go directly to the multimodal embedder, and
+  text attention stays causal (`use_bidirectional_attention` is unset) while
+  per-layer input embeddings look up `pad_token_id` at image positions and
+  project the injected image features. The 27-block, 1,152-dimensional 26B-A4B
+  and 31B towers instead standardize pooled features, do not clip projections,
+  and apply bidirectional image-span attention. On SM120, `gemma-4-e2b` passes
+  real-checkpoint Hugging Face encoder parity, `ignition export` (`35` graphs
+  including `5` vision graphs), and live `flare run` multimodal serving;
+  real-checkpoint qualification for `gemma-4-e4b` and `gemma-4-e4b-nvfp4`
+  remains open.
 - **Speculation:** Rectangular verification defaulting to 5 drafts (max 7) with
   `google/gemma-4-*-it-assistant` (pinned in
   `hyperflare_recipes/recipes/gemma4/config.py`, or local `assistant/`
@@ -50,10 +62,10 @@
   planning tests (neither has been served through `flare run`), while two-host
   TP2 (`ignition export --ranks 2` and `ignition join`) and
   `--kv-cache-dtype bf16` are implemented and CPU-tested but not yet
-  GPU-qualified. Default context is 262,144 tokens (up to 1,048,576),
-  128-token pages, concurrency 4 (up to 32), 2,048-token prefill chunks, and
-  `--prompt-logprobs`. Sampling follows the model card (`temperature=1.0`,
-  `top_p=0.95`, `top_k=64`).
+  GPU-qualified. Native context is 1,048,576 tokens (capped to available GPU KV
+  pages during planning and serving), 128-token pages, concurrency 4 (up to 32),
+  2,048-token prefill chunks, and `--prompt-logprobs`. Sampling follows the
+  model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
 - **Text precision and KV storage:** Target text layers use `W4A16_NVFP4`
   attention/output projections, `NVFP4` (W4A4) SwiGLU MLPs, and BF16 embeddings
   expanded on load. Each continuation stores 39 circular sliding windows of

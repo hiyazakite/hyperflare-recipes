@@ -595,14 +595,7 @@ def test_prefill_decoder_injects_vision_features_and_rebases_staged_spans():
             image_span_end,
             row_request,
         ):
-            captured.append(
-                (
-                    hidden_states.clone(),
-                    staged_positions.clone(),
-                    image_span_end.clone(),
-                    row_request.clone(),
-                )
-            )
+            captured.append((hidden_states, staged_positions, image_span_end, row_request, ple_layer))
             return hidden_states
 
     decoder = PreparedDecoder.__new__(PreparedDecoder)
@@ -611,8 +604,7 @@ def test_prefill_decoder_injects_vision_features_and_rebases_staged_spans():
     decoder.embed_scale = torch.tensor(1, dtype=torch.bfloat16)
     decoder.ple_embedding = None
     decoder.vision = vision_state
-    decoder.image_token = img_tok
-    decoder.config = SimpleNamespace(sliding_window=4)
+    decoder.config = SimpleNamespace(sliding_window=4, text={"use_bidirectional_attention": "vision"})
     decoder.mode = "prefill"
     decoder.sample = False
     decoder.scoring = None
@@ -634,7 +626,7 @@ def test_prefill_decoder_injects_vision_features_and_rebases_staged_spans():
         sample_count=1,
     )
     decoder(m1)
-    hidden_1, pos_1, span_1, req_1 = captured[-1]
+    hidden_1, pos_1, span_1, req_1, _ = captured[-1]
     assert torch.equal(hidden_1[0], torch.ones(hidden_dim, dtype=torch.bfloat16))
     assert torch.equal(hidden_1[1], vision_state.arena[0, 0])
     assert torch.equal(hidden_1[2], vision_state.arena[0, 1])
@@ -657,7 +649,7 @@ def test_prefill_decoder_injects_vision_features_and_rebases_staged_spans():
         sample_count=1,
     )
     decoder(m2)
-    hidden_2, pos_2, span_2, req_2 = captured[-1]
+    hidden_2, pos_2, span_2, req_2, _ = captured[-1]
     exp_pos, exp_span, exp_req = staged_image_sliding_spans(
         m2.token_ids, m2.positions, m2.starts, m2.query_start_loc, img_tok, 4
     )
@@ -669,6 +661,36 @@ def test_prefill_decoder_injects_vision_features_and_rebases_staged_spans():
     assert torch.equal(pos_2, exp_pos)
     assert torch.equal(span_2, exp_span)
     assert torch.equal(req_2, exp_req)
+
+    # E2B and E4B keep causal attention across images and combine two different PLE inputs.
+    decoder.config = SimpleNamespace(
+        text={"use_bidirectional_attention": None, "pad_token_id": 7},
+        ple_vocabulary=128, num_layers=1, ple_dim=hidden_dim,
+    )
+    decoder.ple_embedding = lambda *, token_ids, num_rows: token_ids[:, None].expand(-1, hidden_dim).bfloat16()
+    decoder.ple_model_proj = torch.nn.Identity()
+    decoder.ple_input_scale = decoder.ple_embed_scale = decoder.ple_combine_scale = 1.0
+    decoder.weights.ple = SimpleNamespace(norm=torch.ones(hidden_dim))
+    decoder(m2)
+    hidden, positions, span, request, ple = captured[-1]
+    assert positions is span is request is None
+    assert torch.equal(hidden[:5], hidden_2[:5])
+    identity = torch.tensor([10, 7, 7, 7, 11], dtype=torch.bfloat16)[:, None]
+    assert torch.equal(ple[:5], rms_norm(hidden_2[:5], decoder.weights.ple.norm, decoder.eps) + identity)
+
+    # Explicit null and out-of-range pad_token_id clamp safely to 0 before PLE lookup.
+    for pad_value in (None, -1, 128):
+        decoder.config = SimpleNamespace(
+            text={"use_bidirectional_attention": None, "pad_token_id": pad_value},
+            ple_vocabulary=128, num_layers=1, ple_dim=hidden_dim,
+        )
+        decoder(m2)
+        _, _, _, _, ple_clamped = captured[-1]
+        clamped_identity = torch.tensor([10, 0, 0, 0, 11], dtype=torch.bfloat16)[:, None]
+        assert torch.equal(
+            ple_clamped[:5],
+            rms_norm(hidden_2[:5], decoder.weights.ple.norm, decoder.eps) + clamped_identity,
+        )
 
 
 def test_prepared_sliding_bf16_attention_wires_image_sliding_and_query_scales(monkeypatch):

@@ -28,6 +28,18 @@ def mxfp8_packed_bytes(rows: int, cols: int) -> int:
     return values + 2 * (values // 32)
 
 
+def mxfp8_linear_bytes(rows: int, cols: int, *, retain_scale_rows: bool = True) -> int:
+    """Device bytes for one b12x MXFP8 linear weight, including 128-padded columns and MMA scale layout."""
+    if rows <= 0 or cols <= 0 or cols % 32 != 0:
+        raise ValueError("MXFP8 linear weights require positive rows and 32-aligned columns")
+    padded_cols = (cols + 127) // 128 * 128
+    chunks = padded_cols // 32
+    values = rows * padded_cols
+    scale_rows = rows * chunks if retain_scale_rows else 0
+    scale_mma = ((rows + 127) // 128 * 128) * ((chunks + 3) // 4 * 4)
+    return values + scale_rows + scale_mma
+
+
 @dataclass(frozen=True)
 class NativeDenseActivationsParameters(ParameterGroup):
     """Quantized activation override for dense projections."""
@@ -422,6 +434,27 @@ class OnlineMXFP8Parameters(ParameterGroup):
             root = context.root
             if root is None or root.speculation is None:
                 raise UsageError(f"--online-mxfp8: {context.alias} requires speculation")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if (
+            not self.enabled
+            or context.recipe is None
+            or context.checkpoint is None
+            or context.world_size is None
+        ):
+            return weights_bytes
+        quantized_map = getattr(context.checkpoint, "online_quantized_device_bytes", None)
+        if not quantized_map:
+            return weights_bytes
+        quantized_device = quantized_map.get(self.effective_scope)
+        if quantized_device is None:
+            return weights_bytes
+        spec = None if context.root is None else context.root.speculation
+        base = context.recipe.base_weights_bytes(context.checkpoint, context.world_size, spec)
+        reduced = context.recipe.base_weights_bytes(
+            context.checkpoint, context.world_size, spec, device_bytes=quantized_device,
+        )
+        return weights_bytes - base + reduced
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         eff_scope = self.effective_scope

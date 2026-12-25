@@ -41,6 +41,7 @@ from ignition.parameters import (
     VisionParameters,
 )
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
 from hyperflare_recipes.components.deepseek_vision import (PreparedVision, VisionInputs, VisionScratch,
@@ -101,9 +102,29 @@ from hyperflare_recipes.components.packed_prefill import (
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
 from .recipe import DeepSeek41Parameters, RECIPE
-from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
+from .tp3_policy import (
+    DeepSeek41TP3Policy,
+    compute_row_shard_splits,
+    is_dcp_roce_topology,
+    is_sm121_topology,
+    load_dcp_b12x_module,
+    validate_dcp_topology,
+)
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
+from .dcp import (
+    DCPContext,
+    DCPShards,
+    DCP_BLOCK_TOPK,
+    DCP_GATHER_MAX_ROWS,
+    DCP_IQ_GATHER_MAX_SHARD_ROWS,
+    DCP_RECON_MAX_CHUNK_BYTES,
+    DCP_TOPK,
+    NVFP4_LATENT_RECORD_BYTES,
+    align_dcp_context,
+    enter_runtime_capture,
+    page_tokens_for_dcp,
+)
 from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime
 from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
@@ -111,10 +132,7 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
-from hyperflare_recipes.components.grammar_delivery import (
-    attach_recipe_grammar_delivery,
-    grammar_delivery_enabled,
-)
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -360,7 +378,8 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
-                       policy: DeepSeek41TP3Policy | None = None):
+                       policy: DeepSeek41TP3Policy | None = None,
+                       dcp_context=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
@@ -368,27 +387,37 @@ def _forward_factories(mla_compute_mode, *, vision,
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
                 mla_compute_mode=mla_compute_mode, examples=examples, policy=policy)
     )
-    return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
-                    kv_runtime=kv_runtime, engram_gather_runtime=engram_gather_runtime,
-                    examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention, policy=policy),
-            draft_factory)
+    decoder_kwargs = dict(
+        vision=vision,
+        mla_compute_mode=mla_compute_mode,
+        kv_runtime=kv_runtime,
+        engram_gather_runtime=engram_gather_runtime,
+        examples=examples,
+        row_shard_prefill=row_shard_prefill,
+        row_shard_attention=row_shard_attention,
+        policy=policy,
+    )
+    if dcp_context is not None:
+        decoder_kwargs["dcp_context"] = dcp_context
+    return (partial(PreparedDecoder, **decoder_kwargs), draft_factory)
 
 
 def _devices_are_sm121(devices: tuple[int, ...]) -> bool:
-    """Return True when every local device ordinal in ``devices`` reports SM121 capability."""
+    """Return True when any local device ordinal in ``devices`` reports SM121 capability."""
     if not devices or not torch.cuda.is_available():
         return False
     count = torch.cuda.device_count()
     if count <= 0:
         return False
     try:
-        return all(
-            0 <= int(dev) < count and torch.cuda.get_device_capability(int(dev)) == (12, 1)
+        caps = tuple(
+            torch.cuda.get_device_capability(int(dev))
             for dev in devices
+            if 0 <= int(dev) < count
         )
     except Exception:
         return False
+    return is_sm121_topology(caps)
 
 
 @dataclass(frozen=True)
@@ -447,6 +476,24 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
+
+    @property
+    def dcp(self) -> bool:
+        if hasattr(self.parameters, "dcp_enabled"):
+            return bool(self.parameters.dcp_enabled)
+        return bool(getattr(self.parameters, "dcp", False))
+
+    @property
+    def dcp_degree(self) -> int:
+        if not self.dcp:
+            return 1
+        if hasattr(self.parameters, "effective_dcp_degree"):
+            return int(self.parameters.effective_dcp_degree(len(self.devices), error_cls=ValueError))
+        return len(self.devices)
+
+    @property
+    def page_tokens(self) -> int:
+        return page_tokens_for_dcp(self.dcp_degree)
 
     @property
     def expert_scale_compression(self) -> str | None:
@@ -631,6 +678,29 @@ class PreparationConfig(BasePreparationConfig):
         if self.is_dfly2 and len(self.devices) < 2:
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        resolved_sm121: bool | None = None
+        if self.dcp or self.policy is None:
+            resolved_sm121 = (
+                _devices_are_sm121(self.devices)
+                if self.is_sm121 is None
+                else bool(self.is_sm121)
+            )
+        if self.dcp:
+            assert resolved_sm121 is not None
+            validate_dcp_topology(
+                dcp=True,
+                dcp_degree=self.dcp_degree,
+                world_size=len(self.devices),
+                is_dfly2=self.is_dfly2,
+                is_sm103=self.sm103 is not None,
+                is_sm121=resolved_sm121,
+                is_roce=is_dcp_roce_topology(
+                    spans_hosts=spans_hosts,
+                    roce_ring=self.roce_ring,
+                    roce_chain=self.roce_chain,
+                ),
+                error_cls=ValueError,
+            )
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
         ):
@@ -642,11 +712,7 @@ class PreparationConfig(BasePreparationConfig):
         from ignition.planning import host_shape_error
 
         if self.policy is None:
-            resolved_sm121 = (
-                _devices_are_sm121(self.devices)
-                if self.is_sm121 is None
-                else bool(self.is_sm121)
-            )
+            assert resolved_sm121 is not None
             resolved = DeepSeek41TP3Policy.resolve(
                 world_size=len(self.devices),
                 prefill_chunk_size=self.prefill_chunk_size,
@@ -660,9 +726,15 @@ class PreparationConfig(BasePreparationConfig):
                 is_dfly2=self.is_dfly2,
                 is_sm103=self.sm103 is not None,
                 is_sm121=resolved_sm121,
-                is_roce=spans_hosts,
+                is_roce=is_dcp_roce_topology(
+                    spans_hosts=spans_hosts,
+                    roce_ring=self.roce_ring,
+                    roce_chain=self.roce_chain,
+                ),
                 tiered_offload=self.tiered_moe_offload.enabled,
                 trellismx=self.trellismx_sidecar_sha256 is not None,
+                dcp=self.dcp,
+                dcp_degree=self.dcp_degree if self.dcp else None,
                 speculative_graph_budget=int(
                     self.parameters.speculation.graph_budget
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
@@ -674,8 +746,10 @@ class PreparationConfig(BasePreparationConfig):
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
         if error:
             raise ValueError(error)
-        if not PAGE_TOKENS <= self.context <= 1048576 or self.context % PAGE_TOKENS:
-            raise ValueError("DeepSeek context must be 128-aligned in [128,1048576]")
+        pt = self.page_tokens
+        max_context = align_dcp_context(1048576, pt)
+        if not pt <= self.context <= max_context or self.context % pt:
+            raise ValueError(f"DeepSeek context must be {pt}-aligned in [{pt},{max_context}]")
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         if (self.sm103 is not None and self.sm103.prefill_staging is not None
@@ -1035,6 +1109,56 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
     if config.vocabulary_parallel_sampling:
         total += _dcp_bytes(verification_samples, 64 * world)
         total += _dcp_bytes(verification_samples, 512 * world)
+    if getattr(config, "dcp", False):
+        dcp_deg = int(getattr(config, "dcp_degree", world))
+        dcp_subgroup = 1 < dcp_deg < world
+        if not dcp_subgroup:
+            dcp_rows = max(config.decode_tokens, 64)
+            dcp_owner_rows = (dcp_rows + dcp_deg - 1) // dcp_deg
+            _dcp_topk_mod = load_dcp_b12x_module(
+                "b12x.comm.pcie.pcie_dcp_topk",
+                "_candidate_staging_layout",
+                "_SIGNAL_BYTES",
+                context="DeepSeek V4.1 DCP peer-slab sizing",
+            )
+            sig_bytes = int(_dcp_topk_mod._SIGNAL_BYTES)
+
+            def _dcp_topk_slab_bytes(topk_k: int) -> int:
+                return _align256(
+                    int(
+                        _dcp_topk_mod._candidate_staging_layout(
+                            signal_bytes=sig_bytes,
+                            max_rows=dcp_rows,
+                            topk=topk_k,
+                            world_size=dcp_deg,
+                            counted=True,
+                        ).slab_bytes
+                    )
+                )
+
+            _sm_ag_mod = load_dcp_b12x_module(
+                "b12x.comm.pcie.pcie_sm_allgather",
+                "_sm_allgather_layout",
+                context="DeepSeek V4.1 DCP peer-slab sizing",
+            )
+            ag_max_bytes = dcp_deg * dcp_owner_rows * DCP_BLOCK_TOPK * 4
+            dcp_topk_ag_slab = _align256(
+                int(_sm_ag_mod._sm_allgather_layout(max_bytes=ag_max_bytes, world_size=dcp_deg).slab_bytes)
+            )
+            total += _dcp_topk_slab_bytes(DCP_TOPK) + _dcp_topk_slab_bytes(DCP_BLOCK_TOPK) + dcp_topk_ag_slab
+        if (
+            not getattr(getattr(config, "tiered_moe_offload", None), "enabled", False)
+            and getattr(config, "row_shard_attention", False)
+            and getattr(config, "prefill_chunk_size", 0) >= 768
+            and world > 1
+            and _dma_all_reduce_capable_target()[0] is not None
+        ):
+            max_iq_shard = min(
+                DCP_IQ_GATHER_MAX_SHARD_ROWS,
+                max(1, config.prefill_chunk_size // (2 * world)),
+            )
+            iq_shard_bytes = _align256(max_iq_shard * 1152 * 2)
+            total += _align256((world - 1) * iq_shard_bytes + 272 * 128 + 4096)
     if (
         policy is not None
         and policy.prefill.defer_cr_mlp1_mode == "512"
@@ -1119,8 +1243,23 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             and not config.prompt_logprobs
             and world > 1
         )
-        compact_oneshot = bool(policy is not None and policy.memory.compact_oneshot)
-        if rs_only_prefill and compact_oneshot:
+        has_dma_prefill = any(
+            _prefill_uses_dma(cap, world, stream_overlap=config.stream_overlap)
+            for cap in (
+                *config.prefill_capacities,
+                *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
+            )
+        )
+        compact_oneshot = bool(
+            policy is not None
+            and policy.memory.compact_oneshot
+            and config.row_shard_prefill
+            and config.stream_overlap
+            and not config.prompt_logprobs
+            and world > 1
+            and (rs_only_prefill or has_dma_prefill)
+        )
+        if compact_oneshot:
             small_prefill_floor = 128 if any(cap < 512 for cap in config.prefill_capacities) else 0
             collective_tokens = max(
                 config.decode_tokens,
@@ -1131,14 +1270,9 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             collective_tokens = config.pcie_all_reduce_tokens
         if policy is not None and policy.memory.engram_single_chunk_decode:
             collective_tokens = max(collective_tokens, ENGRAM_SINGLE_CHUNK_DECODE_TOKENS)
+        if getattr(config, "dcp", False):
+            collective_tokens = max(collective_tokens, 128)
         collective = create_all_reduce_runtime(group, device, max_tokens=collective_tokens, hidden_size=5120, ipc=ipc)
-        has_dma_prefill = any(
-            _prefill_uses_dma(cap, world, stream_overlap=config.stream_overlap)
-            for cap in (
-                *config.prefill_capacities,
-                *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
-            )
-        )
         if has_dma_prefill:
             row_align = world // math.gcd(world, 5120 // 8)
             row_pad = row_align if row_align > 1 else 0
@@ -1208,12 +1342,16 @@ class _CaptureCollectives:
                 item.spin_limit = prev
             return
         targets = [
-            (item, limit)
+            (item, getattr(item, "spin_limit"))
             for item in self._items
-            if (limit := getattr(item, "spin_limit", None)) is not None
+            if hasattr(item, "spin_limit")
         ]
-        if value is not None and targets:
-            self._saved_spin_limits.append((min(limit for _, limit in targets), targets))
+        if value is None:
+            self._saved_spin_limits.clear()
+        elif targets:
+            non_none = [limit for _, limit in targets if limit is not None]
+            prev_key = min(non_none) if non_none else None
+            self._saved_spin_limits.append((prev_key, targets))
         for item, _ in targets:
             item.spin_limit = value
 
@@ -1221,17 +1359,23 @@ class _CaptureCollectives:
     def capture(self, stream=None):
         with contextlib.ExitStack() as stack:
             for item in self._items:
-                stack.enter_context(item.capture(stream=stream))
+                stack.enter_context(enter_runtime_capture(item, stream=stream))
             yield
 
 
-def _capture_collective_target(collective, prefill_collective):
+def _capture_collective_target(*collectives):
     """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
-    if collective is None:
-        return prefill_collective
-    if prefill_collective is None or prefill_collective is collective:
-        return collective
-    return _CaptureCollectives(collective, prefill_collective)
+    seen: set[int] = set()
+    unique = []
+    for item in collectives:
+        if item is not None and id(item) not in seen:
+            seen.add(id(item))
+            unique.append(item)
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return unique[0]
+    return _CaptureCollectives(*unique)
 
 
 def _admission_host_allocator(policy, host_allocator):
@@ -1255,6 +1399,75 @@ def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) ->
         session.release_example_owners()
     if hasattr(session, "reclaim_programs"):
         session.reclaim_programs()
+
+
+class _ProcessGroupCloser:
+    """Destroy recipe-created torch.distributed subgroup ProcessGroups on teardown."""
+
+    def __init__(self, groups=()):
+        self._groups: list[object] = [g for g in groups if g is not None]
+        self._closed = False
+
+    def add(self, pg) -> None:
+        if pg is not None:
+            self._groups.append(pg)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        import logging
+        import torch.distributed as _dist
+
+        destroy = getattr(_dist, "destroy_process_group", None)
+        if not callable(destroy):
+            return
+        logger = logging.getLogger(__name__)
+        for pg in self._groups:
+            try:
+                destroy(pg)
+            except Exception as exc:
+                logger.warning("Failed to destroy DCP subgroup ProcessGroup during teardown: %s", exc)
+
+
+def _close_dcp_cleanup(resources: list[object]) -> None:
+    """Close partially/fully allocated DCP resources before ProcessGroup teardown on failure."""
+    import logging
+
+    logger = logging.getLogger(__name__)
+    seen: list[object] = []
+    deferred_pg: list[_ProcessGroupCloser] = []
+    for res in resources:
+        if res is None or any(res is existing for existing in seen):
+            continue
+        seen.append(res)
+        if isinstance(res, _ProcessGroupCloser):
+            deferred_pg.append(res)
+            continue
+        close_fn = getattr(res, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.warning("Failed to close DCP resource %r during teardown: %s", res, exc)
+    for closer in deferred_pg:
+        try:
+            closer.close()
+        except Exception as exc:
+            logger.warning("Failed to close DCP subgroup ProcessGroup closer during teardown: %s", exc)
+
+
+def _validate_dcp_subgroup_support(core_storage, coordinator) -> None:
+    """Fail closed when subgroup DCP lacks PeerStorage.for_group or register_group hooks."""
+    peer_storage = None if core_storage is None else getattr(core_storage, "peer_storage", None)
+    if peer_storage is None or not hasattr(peer_storage, "for_group"):
+        raise RuntimeError(
+            "DeepSeek V4.1 subgroup DCP requires PeerStorage.for_group on core_storage.peer_storage"
+        )
+    if coordinator is None or not hasattr(coordinator, "register_group"):
+        raise RuntimeError(
+            "DeepSeek V4.1 subgroup DCP requires CollectivePreparation.register_group on coordinator"
+        )
 
 
 # Side-stream purposes in DeepSeek-V4.1 that may invoke cuBLAS during warmup/capture:
@@ -1398,6 +1611,8 @@ def _bind_reference_draft_heads(model, config):
 
 
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    if getattr(config, "dcp_degree", 1) != 1:
+        raise ValueError("reference SM103 model does not support DCP")
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -1531,6 +1746,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                                        session, core_storage, sequence, frame, weights_bytes,
                                        tier_bytes, has_vision=True, progress=None,
                                        compute_sm_count=0):
+    if getattr(config, "dcp_degree", 1) != 1:
+        raise ValueError("reference SM103 model does not support DCP")
     from hyperflare_recipes.components.speculation import SpeculativeRngState
     from ignition.preparation.tensor_metadata import record_numeric_tensor
     from .reference_cache import ReferenceCacheLayout, ReferenceCacheStorage, ReferenceCacheTransaction
@@ -1803,6 +2020,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=None, coordinator=None, session=session, name=name,
                         capacity=capacity, admission_buffers=admission, draft_state=enabled,
+                        page_tokens=PAGE_TOKENS,
                         excluded_regions=() if enabled else draft_excluded)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
@@ -1964,7 +2182,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot_name,
@@ -2517,9 +2735,61 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
         )
 
 
+def _allocate_dcp_recon_runtime(
+    *,
+    dcp_group,
+    device,
+    dcp_ipc,
+) -> object:
+    """Allocate the dynamic-``end_sp`` zero-DMA CuTe DSL ``PCIeDCPKVReconstruct`` runtime for DCP.
+
+    Fails closed with ``RuntimeError`` when ``b12x.comm.pcie.pcie_dcp_kv_reconstruct`` is absent
+    rather than falling back silently.
+    """
+    recon_mod = load_dcp_b12x_module(
+        "b12x.comm.pcie.pcie_dcp_kv_reconstruct",
+        "PCIeDCPKVReconstruct",
+        context="DeepSeek V4.1 DCP active-KV reconstruction",
+    )
+    return recon_mod.PCIeDCPKVReconstruct.from_exchange_group(
+        exchange_group=dcp_group,
+        device=device,
+        max_shard_bytes=DCP_RECON_MAX_CHUNK_BYTES,
+        ipc=dcp_ipc,
+        stream_affine=False,
+    )
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    dcp_cleanup: list[object] = []
+    try:
+        return _prepare_rank_impl(
+            snapshot,
+            config,
+            rank=rank,
+            group=group,
+            progress=progress,
+            core_storage=core_storage,
+            _dcp_cleanup=dcp_cleanup,
+        )
+    except BaseException:
+        if dcp_cleanup:
+            devices = getattr(config, "devices", None)
+            drain_device = (
+                torch.device("cuda", devices[rank])
+                if devices is not None and rank < len(devices)
+                else None
+            )
+            reset_failed_preparation_graphs((), device=drain_device, owners=(), outer_cleanup=dcp_cleanup)
+            _close_dcp_cleanup(dcp_cleanup)
+        raise
+
+
+def _prepare_rank_impl(
+    snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup: list[object]
+):
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
                                        progress=progress, core_storage=core_storage)
@@ -2721,7 +2991,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             progress(f"Host-mapped vision weights: {weights.vision_host_region.nbytes / (1 << 30):.3f} GiB per rank")
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
-    grammar_readiness = grammar_delivery_enabled(shard=shard)
     tables = Tables.prepare(
         manifest,
         weights.config,
@@ -2733,18 +3002,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         progress=progress,
         shard=shard,
         lcm_shards=lcm_shards,
-        extra_readiness_intervals=int(grammar_readiness),
+        extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
     )
     with phase(progress, "Allocate model state and collectives"):
+        page_tokens = config.page_tokens
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
-        slots, blocks = config.request_capacity, config.context // PAGE_TOKENS
+        slots, blocks = config.request_capacity, config.context // page_tokens
         execution_rows = slots * (max(config.speculative_widths) if config.dspark else 1)
         state_rows = snapshots + execution_rows
-        pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
+        pages = (config.prefill_chunk_size + page_tokens - 1) // page_tokens + 2 * slots
         if config.kv_pages is not None:
             pages = config.kv_pages
         bytes_per_page = page_bytes(weights.config)
@@ -2780,8 +3050,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
         grammar_delivery = attach_recipe_grammar_delivery(
             requests, config, completion,
-            timings=tables.timings if grammar_readiness else None,
-            readiness_interval=len(tables.geometry.layer_ids) if grammar_readiness else None,
+            timings=tables.timings,
+            readiness_interval=len(tables.geometry.layer_ids),
             shard=shard,
         )
         verification_samples = (
@@ -2843,6 +3113,182 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             logprob_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=small_ipc))
+        dcp_context = None
+        dcp_subgroup_closer = None
+        if config.dcp and group is not None:
+            PCIeDCPKVGather = load_dcp_b12x_module(
+                "b12x.comm.pcie.pcie_dcp_kv_gather", "PCIeDCPKVGather"
+            ).PCIeDCPKVGather
+            PCIeDCPTopKOwnerExchange = load_dcp_b12x_module(
+                "b12x.comm.pcie.pcie_dcp_topk", "PCIeDCPTopKOwnerExchange"
+            ).PCIeDCPTopKOwnerExchange
+
+            dcp_deg = config.dcp_degree
+            dcp_subgroup = 1 < dcp_deg < shard.world_size
+            if dcp_subgroup:
+                import torch.distributed as _dist
+
+                _validate_dcp_subgroup_support(core_storage, coordinator)
+                # Collectively build contiguous DCP subgroups (e.g. {0,1} and {2,3} for DCP=2 on TP=4)
+                # in identical order across all TP ranks, register each subgroup with the coordinator,
+                # and scope PeerStorage descriptors strictly to subgroup members (avoiding world-scoped PeerSlab).
+                dcp_group = None
+                dcp_subgroup_closer = _ProcessGroupCloser()
+                _dcp_cleanup.append(dcp_subgroup_closer)
+                my_group_idx = shard.rank // dcp_deg
+                pg_backend = _dist.get_backend(group)
+                group_ranks = (
+                    list(_dist.get_process_group_ranks(group))
+                    if hasattr(_dist, "get_process_group_ranks")
+                    else list(range(shard.world_size))
+                )
+                non_member = getattr(getattr(_dist, "GroupMember", None), "NON_GROUP_MEMBER", None)
+                for g_idx in range(shard.world_size // dcp_deg):
+                    sub_ranks = group_ranks[g_idx * dcp_deg : (g_idx + 1) * dcp_deg]
+                    pg = _dist.new_group(ranks=sub_ranks, backend=pg_backend)
+                    if g_idx == my_group_idx:
+                        if pg is not None and (non_member is None or pg != non_member):
+                            dcp_subgroup_closer.add(pg)
+                        dcp_group = pg
+                        if coordinator is not None:
+                            coordinator.register_group(tuple(sub_ranks), pg)
+                dcp_rank = shard.rank % dcp_deg
+                dcp_ipc = core_storage.peer_storage.for_group(dcp_group)
+                dcp_small_ipc = dcp_ipc
+            else:
+                dcp_group = group
+                dcp_rank = shard.rank
+                dcp_ipc = core_storage.peer_storage
+                dcp_small_ipc = small_ipc
+
+            dcp_topk_max_rows = max(config.decode_tokens, 64)
+            dcp_gather_max_rows = max(config.decode_tokens, DCP_GATHER_MAX_ROWS)
+            dcp_kv_gather = PCIeDCPKVGather.from_exchange_group(
+                exchange_group=dcp_group,
+                device=device,
+                max_rows=dcp_gather_max_rows,
+                topk=DCP_TOPK,
+                record_bytes=NVFP4_LATENT_RECORD_BYTES,
+                stream_affine=False,
+                ipc=dcp_ipc,
+            )
+            _dcp_cleanup.append(dcp_kv_gather)
+            dcp_topk_512 = PCIeDCPTopKOwnerExchange.from_exchange_group(
+                exchange_group=dcp_group,
+                device=device,
+                max_rows=dcp_topk_max_rows,
+                topk=DCP_TOPK,
+                stream_affine=False,
+                ipc=dcp_small_ipc,
+            )
+            _dcp_cleanup.append(dcp_topk_512)
+            dcp_topk_2048 = PCIeDCPTopKOwnerExchange.from_exchange_group(
+                exchange_group=dcp_group,
+                device=device,
+                max_rows=dcp_topk_max_rows,
+                topk=DCP_BLOCK_TOPK,
+                stream_affine=False,
+                ipc=dcp_small_ipc,
+            )
+            _dcp_cleanup.append(dcp_topk_2048)
+            # Persistent [2, max_gather_rows, 512] int32 tile scratch_indices (256 KiB for max_rows=64)
+            # written by source layers and read directly by suffix128 follower layers.
+            dcp_tile_scratch_indices = persistent_zeros(
+                (2, dcp_gather_max_rows, DCP_TOPK),
+                torch.int32,
+                device,
+            )
+            record_numeric_tensor(dcp_tile_scratch_indices)
+            dcp_owned_extra: list[object] = []
+            dcp_topk_allgather = None
+            if coordinator is not None and not coordinator.spans_hosts:
+                PCIeSmP2PAllGather = load_dcp_b12x_module(
+                    "b12x.comm.pcie.pcie_sm_allgather", "PCIeSmP2PAllGather"
+                ).PCIeSmP2PAllGather
+
+                dcp_topk_owner_rows = -(-dcp_topk_max_rows // dcp_deg)
+                dcp_topk_ag_bytes = dcp_deg * dcp_topk_owner_rows * DCP_BLOCK_TOPK * 4
+                dcp_topk_allgather = PCIeSmP2PAllGather.from_exchange_group(
+                    exchange_group=dcp_group,
+                    device=device,
+                    max_bytes=dcp_topk_ag_bytes,
+                    ipc=dcp_small_ipc,
+                    block_limit=16,
+                    stream_affine=False,
+                )
+                dcp_owned_extra.append(dcp_topk_allgather)
+                _dcp_cleanup.append(dcp_topk_allgather)
+                dcp_reduction_runtime = None if dcp_subgroup else collective
+            else:
+                dcp_reduction_runtime = collective
+            dcp_recon_runtime = None
+            if coordinator is not None and not coordinator.spans_hosts:
+                dcp_recon_runtime = _allocate_dcp_recon_runtime(
+                    dcp_group=dcp_group,
+                    device=device,
+                    dcp_ipc=dcp_ipc,
+                )
+                dcp_owned_extra.append(dcp_recon_runtime)
+                _dcp_cleanup.append(dcp_recon_runtime)
+            dcp_identity_page_table = persistent_copy(
+                torch.arange(blocks * dcp_deg, dtype=torch.int32, device=device).view(
+                    1, blocks * dcp_deg
+                )
+            )
+            record_numeric_tensor(dcp_identity_page_table)
+            dcp_iq_gather_runtime = None
+            if (
+                coordinator is not None
+                and not coordinator.spans_hosts
+                and not config.tiered_moe_offload.enabled
+                and config.row_shard_attention
+                and config.prefill_chunk_size >= 768
+            ):
+                dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
+                max_iq_shard = min(
+                    DCP_IQ_GATHER_MAX_SHARD_ROWS,
+                    max(1, config.prefill_chunk_size // (2 * shard.world_size)),
+                )
+                if dma_ar_mode == "wrapper":
+                    dcp_iq_gather_runtime = dma_ar_target(
+                        group,
+                        device,
+                        max_tokens=shard.world_size * max_iq_shard,
+                        hidden_size=1152,
+                        ipc=small_ipc,
+                        all_reduce_capable=False,
+                    )
+                elif dma_ar_mode == "direct":
+                    dcp_iq_gather_runtime = dma_ar_target(
+                        exchange_group=group,
+                        device=device,
+                        max_bytes=shard.world_size * max_iq_shard * 1152 * 2,
+                        ipc=small_ipc,
+                        all_reduce_capable=False,
+                    )
+                if dcp_iq_gather_runtime is not None:
+                    dcp_owned_extra.append(dcp_iq_gather_runtime)
+                    _dcp_cleanup.append(dcp_iq_gather_runtime)
+            dcp_context = DCPContext(
+                shards=DCPShards.on(
+                    dcp_rank,
+                    dcp_deg,
+                    device,
+                    global_rank=shard.rank,
+                    tp_world=shard.world_size,
+                ),
+                kv_gather=dcp_kv_gather,
+                topk_512=dcp_topk_512,
+                topk_2048=dcp_topk_2048,
+                reduction_runtime=dcp_reduction_runtime,
+                coordinator=coordinator,
+                iq_gather_runtime=dcp_iq_gather_runtime,
+                owned_extra_runtimes=tuple(dcp_owned_extra),
+                recon_runtime=dcp_recon_runtime,
+                identity_page_table=dcp_identity_page_table,
+                topk_allgather=dcp_topk_allgather,
+                tile_scratch_indices=dcp_tile_scratch_indices,
+            )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective
         )
@@ -2867,12 +3313,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
         )
+        if config.dcp_degree > 1:
+            tuning_payload["dcp_degree"] = config.dcp_degree
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         forward_ns = {**tiered.identity_fields(), **build_forward_namespace(weights, policy)}
+        if config.dcp_degree > 1:
+            forward_ns["dcp_degree"] = config.dcp_degree
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -3006,7 +3456,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
-            policy=policy)
+            policy=policy,
+            dcp_context=dcp_context)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -3062,7 +3513,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     None if config.is_dfly2 else PreparedMarkov,
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
-                logit_offset=1 if config.is_dfly2 else 0)
+                logit_offset=1 if config.is_dfly2 else 0,
+                page_tokens=page_tokens)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
@@ -3187,6 +3639,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                 if policy is None
                                 else bool(policy.decode.fuse_decode_prologue)
                             ),
+                            page_tokens=page_tokens,
                             )
                         if glue_pass2:
                             batch.functional_validation = True
@@ -3200,7 +3653,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             context_factory=ctx_factory,
                             sample=sample)
                         if getattr(decoder, "is_asym_row_shard", False):
-                            forward.compilation_variant = f"rank{shard.rank}"
+                            forward.compilation_variant = f"{forward.compilation_variant}.rank{shard.rank}"
                         fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
                         if graph_kind == "prefill" and lookahead_inputs is not None:
                             fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
@@ -3250,6 +3703,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     inputs, requests, metadata[name], mode="prefill", shard=shard, pool=pool,
                     input_vocabulary=None,
                     validate_prefill=None,
+                    page_tokens=page_tokens,
                 )
                 if glue_pass2:
                     batch.functional_validation = True
@@ -3314,7 +3768,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name,
-                        capacity=capacity, admission_buffers=admission, draft_state=enabled)
+                        capacity=capacity, admission_buffers=admission, draft_state=enabled,
+                        page_tokens=page_tokens)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     h24_split_arrive = None
@@ -3351,6 +3806,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 _sp.materialize()
         pool.clear_for_preparation()
 
+    graphs = {}
+    repack_tuning_graphs = None
+    stream = None
     try:
         if feature_pool is not None:
             torch.cuda.synchronize(device)
@@ -3433,13 +3891,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             core_storage.seal_low_window()
         _register_cublas_auxiliary_streams(session, device, policy=policy)
         _before_run = None
-        if tight_tp3_resident:
+        if tight_tp3_resident or dcp_context is not None:
             def _before_run(_name):
-                torch.cuda.empty_cache()
-                if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
-                    _gc.collect()
+                if dcp_context is not None:
+                    dcp_context.reset_slots()
+                if tight_tp3_resident:
                     torch.cuda.empty_cache()
-        capture_collectives = _capture_collective_target(collective, prefill_collective)
+                    if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
+                        _gc.collect()
+                        torch.cuda.empty_cache()
+        capture_collectives = _capture_collective_target(
+            collective,
+            prefill_collective,
+            *(dcp_context.capture_collectives() if dcp_context is not None else ()),
+        )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
         with compile_scope:
@@ -3488,9 +3953,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
     except BaseException as exc:
         primary_exc = exc
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        tiered.close()
+        _close_failed_preparation(
+            graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered,
+            repack_tuning_graphs=repack_tuning_graphs, dcp_cleanup=_dcp_cleanup, session=session, stream=stream,
+        )
         raise
     finally:
         if unbacked_dynamic:
@@ -3506,20 +3972,21 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot.name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
-        "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": PAGE_TOKENS,
+        "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": page_tokens,
         "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
             image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool,
             image_slots=config.image_concurrency if vision_state is not None else 0,
-            page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
+            page_tokens=page_tokens, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
-            steering=has_steering)}
+            steering=has_steering,
+            dcp_degree=config.dcp_degree)}
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
         + (weights.vision_host_region.nbytes if getattr(weights, "vision_host_region", None) is not None else 0)
@@ -3547,7 +4014,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
         "preparation_state_bytes": int(pool.memory_capacity[0].item()) * layout.row_bytes,
-        "pages": pages, "page_bytes": bytes_per_page, "page_tokens": PAGE_TOKENS,
+        "pages": pages, "page_bytes": bytes_per_page, "page_tokens": page_tokens,
+        **({"dcp_degree": config.dcp_degree} if config.dcp_degree > 1 else {}),
         "kv_bytes": pages * bytes_per_page, "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": arena.nbytes,
         "graphs": len(graphs), "prefill_capacities": config.prefill_capacities,
         "indexer_query_rows": INDEXER_QUERY_ROWS,
@@ -3599,12 +4067,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, coordinator, speculation, confidence,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab,
+            *(dcp_context.close_resources() if dcp_context is not None else ()),
+            dcp_subgroup_closer,
+            coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
+             *(dcp_context.close_resources() if dcp_context is not None else ()),
+             small_peer_slab, dcp_subgroup_closer,
+             getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
         model.package_sidecars = {"tp3-policy.json": policy.to_metadata()}
     return model
+
+
+def _close_failed_preparation(
+    graphs, *, device, grammar_delivery, tiered, repack_tuning_graphs=None, dcp_cleanup=None, session=None, stream=None,
+):
+    if repack_tuning_graphs:
+        graphs = (*graphs.values(), *(tuner.graph for tuner in repack_tuning_graphs.values()))
+    # The outer rank handler may close only the DCP owners left in its list.
+    reset_failed_preparation_graphs(
+        graphs, device=device, owners=(grammar_delivery, tiered, session, stream), outer_cleanup=dcp_cleanup,
+    )
+    if grammar_delivery is not None:
+        grammar_delivery.close()
+    tiered.close()

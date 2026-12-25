@@ -17,6 +17,8 @@ from hyperflare_recipes.recipes.deepseek41 import contract as deepseek41_contrac
 from hyperflare_recipes.recipes.gemma4 import contract as gemma4_contract
 from hyperflare_recipes.recipes.glm53 import contract as glm53_contract
 from hyperflare_recipes.recipes.glm53.mla import MLAState
+from hyperflare_recipes.recipes.glm54 import contract as glm54_contract
+from hyperflare_recipes.recipes.glm54.state import LoopMLAState as Glm54LoopMLAState, MLAState as Glm54MLAState
 from hyperflare_recipes.recipes.kimi3 import contract as kimi3_contract
 from hyperflare_recipes.recipes.minimax_m3 import contract as minimax_m3_contract
 from hyperflare_recipes.recipes.mistral5 import contract as mistral5_contract
@@ -107,6 +109,54 @@ def test_glm53_mla_regions_track_context_parallel_replication():
 
     with pytest.raises(ValueError, match="bool"):
         glm53_contract.mla_history_regions({}, layers, page_tokens=256, replicated=1)
+
+
+def test_glm54_mla_regions_are_replicated_and_ring_swa_lives_in_state_pool():
+    ring_layout = StateLayout.from_specs([
+        ("layer0.latent_page", (64, 656), torch.uint8),
+        ("layer0.index_page", (64, 132), torch.uint8),
+        ("layer0.loop1.latent", (128, 656), torch.uint8),
+        ("last_hidden", (6144,), torch.bfloat16),
+        ("consumed_tokens", (1,), torch.int64),
+    ])
+    ring_layer = Glm54MLAState(
+        cache=torch.zeros((2, 64, 656), dtype=torch.uint8),
+        index=SimpleNamespace(cache=torch.zeros((2, 64, 132), dtype=torch.uint8)),
+        loop=Glm54LoopMLAState(cache=torch.zeros((4, 128, 656), dtype=torch.uint8), ring_capacity=128),
+    )
+    ring_buffers = {}
+    ring_regions = glm54_contract.mla_history_regions(
+        ring_buffers, (ring_layer,), page_tokens=64, replicated=True, paged_swa=False
+    )
+    ring_wire = _roundtrip_regions(
+        glm54_contract.prepare(
+            {}, ring_buffers, SimpleNamespace(layout=ring_layout), page_tokens=64, draft_lag=1, regions=ring_regions
+        )
+    )
+    assert ring_wire["state_pool"].replicated is False
+    assert ring_wire["cache.0.latent"].replicated is True
+    assert ring_wire["cache.0.index"].replicated is True
+    assert "cache.0.loop1.latent" not in ring_wire
+
+    paged_layer = Glm54MLAState(
+        cache=torch.zeros((2, 64, 656), dtype=torch.uint8),
+        index=SimpleNamespace(cache=torch.zeros((2, 64, 132), dtype=torch.uint8)),
+        loop=Glm54LoopMLAState(cache=torch.zeros((2, 64, 656), dtype=torch.uint8), ring_capacity=0),
+    )
+    paged_buffers = {}
+    paged_regions = glm54_contract.mla_history_regions(
+        paged_buffers, (paged_layer,), page_tokens=64, replicated=True, paged_swa=True
+    )
+    paged_wire = _roundtrip_regions(
+        glm54_contract.prepare(
+            {}, paged_buffers, SimpleNamespace(layout=ring_layout), page_tokens=64, draft_lag=1, regions=paged_regions
+        )
+    )
+    assert paged_wire["cache.0.loop1.latent"].replicated is True
+    assert paged_wire["cache.0.loop1.latent"].kind == wire.PAGED_LATENT
+
+    with pytest.raises(ValueError, match="bool"):
+        glm54_contract.mla_history_regions({}, (ring_layer,), page_tokens=64, replicated=1)
 
 
 def test_kimi3_regions_replicate_only_without_context_parallel():

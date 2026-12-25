@@ -12,7 +12,21 @@ import torch.nn.functional as F
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.dspark import PreparedFeedbackCapture
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    bind_shared_expert_schedule,
+    build_moe_schedule_trial,
+    child_plans_digest,
+    collect_shared_expert_schedule_plans,
+    default_shared_expert_schedule,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+    weight_format_signature,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
     MHCScratch,
@@ -139,6 +153,7 @@ class PreparedLayer:
         visible=None,
         indices=None,
         examples=None,
+        tune_overlap: bool = True,
     ):
         s, text = scratch, pool.config.text
         self.carry = carry
@@ -201,19 +216,18 @@ class PreparedLayer:
             max_rows_per_call=2048 if mode == "prefill" else None,
             **options,
         ).functional()
+        ffn = weights.experts
         self.router_projection = UnquantizedProjection(
             s.ffn_hc.normalized,
-            weights.experts.router,
+            ffn.router,
             s.router_logits,
             session=session,
             name=name + ".router",
         ).functional(session=session)
-        self.router = PreparedRouting(
-            weights.experts, s, metadata, mode=mode, session=session, name=name + ".route"
-        )
+        self.router = PreparedRouting(ffn, s, metadata, mode=mode, session=session, name=name + ".route")
         self.experts = PreparedRoutedExperts(
             s.ffn_hc.normalized,
-            weights.experts.experts,
+            ffn.experts,
             s.router.ids,
             s.router.weights,
             s.routed,
@@ -223,7 +237,7 @@ class PreparedLayer:
         )
         self.shared = PreparedMLP(
             s.ffn_hc.normalized,
-            weights.experts.shared,
+            ffn.shared,
             s.shared.gate_up,
             s.shared.intermediate,
             s.shared.output,
@@ -234,25 +248,73 @@ class PreparedLayer:
             round_silu=False,
             activation_mode="auto",
         )
+        self._tokens = int(s.ffn_hc.normalized.shape[0])
+        self._hidden = int(s.ffn_hc.normalized.shape[1])
+        self._device = s.ffn_hc.normalized.device
+        self._mode = str(mode)
+        self._overlap_owner = None
         self.concurrent_shared = None
-        rows = s.ffn_hc.normalized.shape[0]
-        overlap = rows >= 2048 if mode == "prefill" else rows <= 256
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
+        overlap = self._tokens >= 2048 if mode == "prefill" else self._tokens <= 256
+        default_defer = mode == "prefill" or self._tokens <= 8
         if overlap and self.router.text is not None and workspace.overlap:
             parallel_plans = (self.router_projection.plan, self.router.text.plan, self.experts.plan)
             if self.router.vision is not None:
                 parallel_plans += (self.router.vision.plan,)
-            self.concurrent_shared = ConcurrentSharedExpert(
+            self._overlap_owner = ConcurrentSharedExpert(
                 self.shared,
                 parallel_plans=parallel_plans,
                 session=session,
                 workspace=workspace,
-                defer_launch=mode == "prefill" or rows <= 8,
+                defer_launch=default_defer,
             )
         self.experts.functional(session=session)
-        if self.concurrent_shared is None:
+        if self._overlap_owner is None:
             self.shared.functional(session=session)
         else:
-            self.concurrent_shared.functional(session=session)
+            self._overlap_owner.functional(session=session)
+            is_offloaded = (
+                getattr(ffn.experts, "_is_offloaded_layer_scales", False)
+                or getattr(self.experts, "_is_offloaded_layer_scales", False)
+                or getattr(self.experts, "_is_tiered_routed_experts", False)
+            )
+            default_schedule = default_shared_expert_schedule(overlap=True, defer_launch=default_defer)
+            register_schedule = bool(
+                tune_overlap and mode != "prefill" and self._tokens <= 256
+                and session_autotune_enabled(session) and not is_offloaded
+            )
+            bind_shared_expert_schedule(self, default_schedule, release_unused_owner=not register_schedule)
+            if register_schedule:
+                schedule_key = make_shared_expert_schedule_key(
+                    hidden=self._hidden,
+                    sh_intermediate=int(s.shared.intermediate.shape[-1]),
+                    rows=self._tokens,
+                    device=self._device,
+                    routed_signature={
+                        "recipe": "deepseek4",
+                        "cls": "PreparedLayer",
+                        "mode": self._mode,
+                        "num_experts": int(ffn.experts.num_experts),
+                        "top_k": int(s.router.ids.shape[1]),
+                        "routed_intermediate": int(ffn.experts.intermediate_size),
+                        "world_size": int(shard.world_size),
+                        "default_defer": bool(default_defer),
+                        "swiglu_limit": None if text["swiglu_limit"] is None else float(text["swiglu_limit"]),
+                        "experts_format": weight_format_signature(ffn.experts),
+                        "shared_gate_up_format": weight_format_signature(getattr(ffn.shared, "gate_up", None)),
+                        "shared_down_format": weight_format_signature(getattr(ffn.shared, "down", None)),
+                        "router_dtype": str(ffn.router.dtype),
+                        "correction_dtype": None if ffn.correction is None else str(ffn.correction.dtype),
+                    },
+                )
+                register_shared_expert_schedule_target(
+                    session,
+                    key=schedule_key,
+                    default_schedule=default_schedule,
+                    make_trial=self._build_schedule_trial,
+                    apply_schedule=self.apply_shared_expert_schedule,
+                    plan_signature=self._schedule_plan_digest,
+                )
         self.mlp_reduce = PreparedAllReduce(
             s.mlp_partial,
             s.mlp_output,
@@ -279,16 +341,75 @@ class PreparedLayer:
         if self.post is not None:
             self.post.functional()
 
+    def _require_schedule_inputs(self, num_valid_tokens):
+        if self.router.text is None:
+            raise ValueError("PreparedLayer._run_schedule requires a prepared text router")
+        if num_valid_tokens is None:
+            raise ValueError("PreparedLayer._run_schedule requires num_valid_tokens")
+
+    def _run_ffn(self, normalized, *, overlap, launch_order, metadata=None, num_valid_tokens=None):
+        if metadata is None:
+            self._require_schedule_inputs(num_valid_tokens)
+        pending = None if overlap is None else overlap.start(normalized, launch_order=launch_order)
+        logits = self.router_projection(normalized)
+        if metadata is not None:
+            routes = self.router(logits, metadata)
+        else:
+            routes = self.router.text(logits, num_valid_tokens=num_valid_tokens)
+        routed = self.experts(normalized, routes.ids, routes.weights)
+        shared = (
+            self.shared(normalized) if pending is None
+            else overlap.finish(pending, routed, launch_order=launch_order)
+        )
+        return routed, shared
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        bind_shared_expert_schedule(self, schedule)
+
+    def _run_schedule(self, source, *, schedule: str, num_valid_tokens: torch.Tensor):
+        self._require_schedule_inputs(num_valid_tokens)
+        launch_order = schedule_launch_order(schedule)
+        overlap = None if launch_order is None else self._overlap_owner
+        if launch_order is not None and overlap is None:
+            raise ValueError(
+                f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner"
+            )
+        return self._run_ffn(
+            source, overlap=overlap, launch_order=launch_order, num_valid_tokens=num_valid_tokens
+        )
+
+    def _schedule_plans(self):
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_projection,
+            router_role="router",
+            router=self.router.text,
+            experts=self.experts,
+            shared=self.shared,
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        return build_moe_schedule_trial(
+            self,
+            tokens=self._tokens,
+            hidden=self._hidden,
+            device=self._device,
+            plans=self._schedule_plans(),
+            has_num_valid_tokens=True,
+            live_arg_name="num_valid_tokens",
+            signature_kind="decode",
+        )
+
     def __call__(self, incoming, metadata, indices):
         residual, post, comb, source = self.attention_hc(*incoming)
         attended, records = self.attention(source, metadata, indices)
         attended = self.attention_reduce(attended)
         residual, post, comb, normalized = self.ffn_hc(attended, residual, post, comb)
-        pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
-        routes = self.router(self.router_projection(normalized), metadata)
-        routed = self.experts(normalized, routes.ids, routes.weights)
-        shared = (self.shared(normalized) if pending is None
-                  else self.concurrent_shared.finish(pending, routed))
+        routed, shared = self._run_ffn(
+            normalized, overlap=self.concurrent_shared, launch_order=None, metadata=metadata
+        )
         output = self.mlp_reduce(routed, addend=shared)
         if self.post is None:
             return (output, residual, post, comb), records
@@ -317,6 +438,7 @@ class PreparedDecoder:
         scoring=None,
         examples=None,
         sample=True,
+        tune_overlap: bool = True,
     ):
         if not sample and mode != "prefill":
             raise ValueError("DeepSeek V4 non-sampling decoder requires prefill mode")
@@ -366,6 +488,7 @@ class PreparedDecoder:
                     visible=visible,
                     indices=self.indices,
                     examples=examples,
+                    tune_overlap=tune_overlap,
                 )
             )
             carry = defer

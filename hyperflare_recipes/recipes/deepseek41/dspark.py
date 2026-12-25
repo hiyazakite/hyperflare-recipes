@@ -11,6 +11,7 @@ import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.host_embedding import HostRowGather
+from hyperflare_recipes.components.persistent_decode import link_persistent_decode_layers
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -113,32 +114,61 @@ class PreparedDraft:
                 tokens=metadata.positions.numel(), page_size=page_size, width=page_size,
                 **({"compact_slots": True} if self.split_swa_h24 else {}))
             draft_layers: list[PreparedLayer] = []
+            carry = False
             for i, layer in enumerate(weights.draft.layers):
-                draft_layers.append(
-                    PreparedLayer(
-                        i,
-                        layer,
-                        None,
-                        scratch,
-                        metadata,
-                        pool,
-                        rotary,
-                        shard=weights.shard,
-                        mode="draft",
-                        runtime=runtime,
-                        coordinator=coordinator,
-                        session=session,
-                        name=f"{name}.layer{i}",
-                        workspace=workspace,
-                        carry=i > 0,
-                        defer_post=i + 1 < len(weights.draft.layers),
-                        mla_compute_mode=mla_compute_mode,
-                        window_metadata=self.window_metadata,
-                        examples=examples,
-                        policy=policy,
-                    )
+                prev_pd = None if i == 0 else getattr(draft_layers[i - 1], "persistent_decode", None)
+                prev_persistent_fused = bool(
+                    prev_pd is not None
+                    and layer.engram is None
+                    and isinstance(layer.residual, dict)
+                    and "attn_norm.weight" in layer.residual
+                    and layer.residual["attn_norm.weight"].dtype == prev_pd.norm_dtype
+                    and layer.residual["attn_norm.weight"].device == prev_pd.device
+                    and tuple(layer.residual["attn_norm.weight"].shape) == (prev_pd.hidden_size,)
+                    and layer.residual["attn_norm.weight"].is_contiguous()
                 )
+                defer_post = i + 1 < len(weights.draft.layers)
+                prepared_draft_layer = PreparedLayer(
+                    i,
+                    layer,
+                    None,
+                    scratch,
+                    metadata,
+                    pool,
+                    rotary,
+                    shard=weights.shard,
+                    mode="draft",
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.layer{i}",
+                    workspace=workspace,
+                    carry=carry,
+                    defer_post=defer_post,
+                    mla_compute_mode=mla_compute_mode,
+                    window_metadata=self.window_metadata,
+                    examples=examples,
+                    policy=policy,
+                    prev_persistent_fused=prev_persistent_fused,
+                    defer_persistent_link=True,
+                )
+                draft_layers.append(prepared_draft_layer)
+                carry = defer_post and getattr(prepared_draft_layer, "persistent_decode", None) is None
             self.layers = tuple(draft_layers)
+            # D0..D1 fuse the next layer's pre-attention mHC + RMSNorm (+ optional MXFP8);
+            # D2 finishes with EPILOGUE_POST_ONLY so `PreparedDraft.__call__` computes the exact
+            # `pre_mix @ residual` contraction for both unnormed `head_hidden` and normed/sliced
+            # `hidden` via the single-launch Triton `collapse_rmsnorm`.
+            link_persistent_decode_layers(
+                self.layers,
+                weights.draft.layers,
+                session=session,
+                workspace=workspace,
+                name=name,
+                aux_layers=(),
+                final_norm_weight=None,
+                final_epilogue_mode=None,
+            )
             _link_fused_mhc_layers(self.layers)
             self.mma_pad_layouts = (
                 mma_pad_layouts(layer.attention for layer in self.layers)

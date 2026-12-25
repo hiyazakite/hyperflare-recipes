@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -31,8 +31,64 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     PackedPrefillParameters,
+    mxfp8_linear_bytes,
     mxfp8_packed_bytes,
 )
+
+_CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
+    item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
+)
+
+
+def _online_mxfp8_kwargs(quantized_device_bytes: int) -> dict[str, Any]:
+    if not _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
+        return {}
+    return {"online_quantized_device_bytes": MappingProxyType({"all": quantized_device_bytes})}
+
+
+def _online_mxfp8_device_bytes(config, base_device_bytes: int) -> int | None:
+    """Resident language-model device bytes after online MXFP8 conversion of plain BF16 linears."""
+    if config.quantization:
+        return None
+    hidden = config.hidden
+    intermediate = config.text["intermediate_size"]
+    attn_heads = config.text["num_attention_heads"]
+    kv_heads = config.text["num_key_value_heads"]
+    head_dim = config.text["head_dim"]
+    k_heads = config.gdn_key_heads
+    v_heads = config.gdn_value_heads
+
+    full_shapes = (
+        ((2 * attn_heads + 2 * kv_heads) * head_dim, hidden),
+        (hidden, attn_heads * head_dim),
+        (intermediate, hidden),
+        (intermediate, hidden),
+        (hidden, intermediate),
+    )
+    linear_shapes = (
+        ((2 * k_heads + 2 * v_heads) * 128, hidden),
+        (2 * v_heads, hidden),
+        (hidden, v_heads * 128),
+        (intermediate, hidden),
+        (intermediate, hidden),
+        (hidden, intermediate),
+    )
+    if any(rows <= 0 or cols <= 0 or cols % 32 != 0 for rows, cols in (*full_shapes, *linear_shapes)):
+        return None
+    full_layers = sum(1 for kind in config.layers if kind == "full_attention")
+    linear_layers = sum(1 for kind in config.layers if kind == "linear_attention")
+    bf16_linear = (
+        full_layers * sum(rows * cols * 2 for rows, cols in full_shapes)
+        + linear_layers * sum(rows * cols * 2 for rows, cols in linear_shapes)
+    )
+    mxfp8_linear = (
+        full_layers * sum(mxfp8_linear_bytes(rows, cols) for rows, cols in full_shapes)
+        + linear_layers * sum(mxfp8_linear_bytes(rows, cols) for rows, cols in linear_shapes)
+    )
+    saving = bf16_linear - mxfp8_linear
+    if saving <= 0 or bf16_linear > base_device_bytes:
+        return None
+    return base_device_bytes - saving
 
 # Image feature slot: 16,384 BF16 vectors at each language-model hidden width.
 VISION_SLOT_BYTES = 16_384 * 5_120 * 2  # 167,772,160 (27B)
@@ -183,6 +239,14 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     if effective_context < PAGE_TOKENS:
         raise UsageError(f"Qwen dense max_position_embeddings must be at least {PAGE_TOKENS}")
     context = None if effective_context == RECIPE.context else effective_context
+    online_quant_kwargs: dict[str, Any] = {}
+    if _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
+        quantized_base = _online_mxfp8_device_bytes(config, base_bytes)
+        online_quant_kwargs["online_quantized_device_bytes"] = (
+            MappingProxyType({"all": quantized_base + draft_bytes})
+            if quantized_base is not None
+            else {}
+        )
     updated = replace(
         replacement,
         device_bytes=device_bytes,
@@ -191,6 +255,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         ranks=ranks,
         plain_ranks=plain_ranks,
         context=context,
+        **online_quant_kwargs,
     )
     return None if updated == replacement else updated
 
@@ -545,6 +610,7 @@ QWEN35_DENSE_RECIPE = Recipe(
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=9_319_737_856, device_bytes=8_411_510_272,
             draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(5_065_610_752),
             ranks=_4B_RANKS, plain_ranks=_4B_RANKS,
             served_model_name="Qwen3.5-4B",
         ),
@@ -554,6 +620,7 @@ QWEN35_DENSE_RECIPE = Recipe(
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=19_306_216_416, device_bytes=17_907_614_208,
             draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(11_421_712_896),
             ranks=_9B_RANKS, plain_ranks=_9B_RANKS,
             served_model_name="Qwen3.5-9B",
         ),
@@ -563,6 +630,7 @@ QWEN35_DENSE_RECIPE = Recipe(
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=4_548_144_832, device_bytes=3_763_655_360,
             draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(2_476_843_712),
             ranks=_2B_RANKS, plain_ranks=_2B_RANKS,
             served_model_name="Qwen3.5-2B",
         ),
@@ -615,6 +683,7 @@ QWEN35_08B_RECIPE = Recipe(
             revision="2fc06364715b967f1860aea9cf38778875588b17",
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=1_746_942_600, device_bytes=1_504_791_232,
+            **_online_mxfp8_kwargs(1_038_332_608),
         ),
     ),
     context=262144,

@@ -9,7 +9,21 @@ import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, PreparedAllReduceAdd, PreparedAllReduceRMSNorm, WeightedGroupSource
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    bind_shared_expert_schedule,
+    build_moe_schedule_trial,
+    child_plans_digest,
+    collect_shared_expert_schedule_plans,
+    default_shared_expert_schedule,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+    weight_format_signature,
+)
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
@@ -139,9 +153,30 @@ class PreparedAttention:
         return self.output(attended.flatten(1))
 
 
+def _reduce_grouped_routed(routed: WeightedGroupSource) -> torch.Tensor:
+    # Invalid routes can leave both operands uninitialized, so mask before multiplication.
+    valid = (routed.ids >= 0) & (routed.ids < routed.id_limit)
+    safe_values = torch.where(valid.unsqueeze(-1), routed.values.float(), 0.0)
+    safe_weights = torch.where(valid, routed.weights.float(), 0.0)
+    return (safe_values * safe_weights.unsqueeze(-1)).sum(dim=1)
+
+
 class PreparedFeedForward:
-    def __init__(self, weights, config, source, scratch, metadata, *, session, name, workspace, overlap, route_output=None):
+    def __init__(self, weights, config, source, scratch, metadata, *, session, name, workspace, overlap,
+                 route_output=None, prefill: bool = False, combine_output: bool = True,
+                 tune_overlap: bool = True):
         self.scratch = scratch
+        self.partial_dtype = scratch.partial.dtype
+        self._tokens = int(source.shape[0])
+        self._hidden = int(config.hidden)
+        self._device = source.device
+        self._prefill = bool(prefill)
+        self._trial_combine_output = bool(combine_output)
+        self.experts = None
+        self.output_source = None
+        self._overlap_owner = None
+        self.concurrent_shared = None
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
         routed = weights.experts is not None
         storage = scratch.shared if routed else scratch.dense
         c = config.text
@@ -149,7 +184,6 @@ class PreparedFeedForward:
             session=session, name=name + (".shared" if routed else ".dense"), workspace=workspace,
             swiglu_limit=c["swiglu_limit"], swiglu_alpha=c["swiglu_alpha"], swiglu_beta=1.,
             round_silu=False, activation_mode="auto")
-        self.experts = self.concurrent = None
         if routed:
             self.router_projection = UnquantizedProjection(source, weights.router, scratch.router_logits,
                 session=session, name=name + ".router").functional(session=session)
@@ -157,32 +191,126 @@ class PreparedFeedForward:
                 score_func="sigmoid", renormalize=True, routed_scaling_factor=c["routed_scaling_factor"],
                 correction_bias=weights.correction, num_valid_tokens=metadata.live_counts[:1])
             self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids, scratch.router.weights,
-                scratch.experts, session=session, name=name + ".experts", workspace=workspace, router_plan=self.router.plan, router=self.router, route_output=route_output)
+                scratch.experts, session=session, name=name + ".experts", workspace=workspace,
+                router_plan=self.router.plan, router=self.router, route_output=route_output)
+            self.output_source = self.experts.output_source
             if overlap:
-                self.concurrent = ConcurrentSharedExpert(self.mlp,
+                self._overlap_owner = ConcurrentSharedExpert(self.mlp,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
                     session=session, workspace=workspace)
-        self.partial_dtype = scratch.partial.dtype
-        self.output_source = None if self.experts is None else self.experts.output_source
-        if self.concurrent is not None:
-            self.concurrent.functional(session=session)
-        if self.experts is not None:
+                self._overlap_owner.functional(session=session)
             self.experts.functional(session=session)
             self.router.functional(session=session)
         self.mlp.functional(session=session)
 
+        if self._overlap_owner is None:
+            return
+        is_offloaded = (
+            getattr(weights.experts, "_is_offloaded_layer_scales", False)
+            or getattr(self.experts, "_is_offloaded_layer_scales", False)
+            or getattr(self.experts, "_is_tiered_routed_experts", False)
+        )
+        default_schedule = default_shared_expert_schedule(overlap=True, defer_launch=False)
+        register_schedule = bool(
+            tune_overlap and self._tokens <= 256 and session_autotune_enabled(session) and not is_offloaded
+        )
+        bind_shared_expert_schedule(self, default_schedule, release_unused_owner=not register_schedule)
+        if not register_schedule:
+            return
+
+        schedule_key = make_shared_expert_schedule_key(
+            hidden=self._hidden,
+            sh_intermediate=int(storage.intermediate.shape[-1]),
+            rows=self._tokens,
+            device=self._device,
+            routed_signature={
+                "recipe": "minimax_m3",
+                "cls": "PreparedFeedForward",
+                "num_experts": int(c["num_local_experts"]),
+                "top_k": int(c["num_experts_per_tok"]),
+                "routed_intermediate": int(weights.experts.intermediate_size),
+                "prefill": self._prefill,
+                "combine_output": self._trial_combine_output,
+                "grouped_output": bool(getattr(self.experts, "grouped_output", False)),
+                "integrated_routing": bool(getattr(self.experts, "integrated_routing", False)),
+                "partial_dtype": str(self.partial_dtype),
+                "swiglu_limit": None if c["swiglu_limit"] is None else float(c["swiglu_limit"]),
+                "swiglu_alpha": float(c["swiglu_alpha"]),
+                "swiglu_beta": 1.0,
+                "routed_scaling_factor": float(c["routed_scaling_factor"]),
+                "experts_format": weight_format_signature(weights.experts),
+                "shared_gate_up_format": weight_format_signature(getattr(weights.mlp, "gate_up", None)),
+                "shared_down_format": weight_format_signature(getattr(weights.mlp, "down", None)),
+                "router_dtype": str(weights.router.dtype),
+                "correction_dtype": None if weights.correction is None else str(weights.correction.dtype),
+            },
+        )
+        register_shared_expert_schedule_target(
+            session, key=schedule_key, default_schedule=default_schedule,
+            make_trial=self._build_schedule_trial, apply_schedule=self.apply_shared_expert_schedule,
+            plan_signature=self._schedule_plan_digest,
+        )
+
+    @property
+    def concurrent(self):
+        return self.concurrent_shared
+
+    def _dispatch(self, source, *, overlap, launch_order, num_valid_tokens, combine_output: bool,
+                  reduce_grouped: bool):
+        pending = None if overlap is None else overlap.start(source, launch_order=launch_order)
+        logits = self.router_projection(source)
+        routes = self.experts.route(logits, num_valid_tokens=num_valid_tokens)
+        routed = self.experts(source, routes.ids, routes.weights, router_logits=logits,
+                              selected_logits=routes.selected_logits, num_valid_tokens=num_valid_tokens)
+        shared = (self.mlp(source) if pending is None
+                  else overlap.finish(pending, routed, launch_order=launch_order))
+        if not combine_output:
+            return routed, shared
+        if isinstance(routed, WeightedGroupSource):
+            if not reduce_grouped:
+                raise ValueError("combine_output=True is unsupported when PreparedFeedForward uses grouped route_output")
+            routed_sum = _reduce_grouped_routed(routed)
+        else:
+            routed_sum = routed.float()
+        return (routed_sum + shared.float()).to(self.partial_dtype)
+
     def __call__(self, source, *, metadata, combine_output=True):
         if self.experts is None:
             return self.mlp(source)
-        pending = None if self.concurrent is None else self.concurrent.start(source)
-        logits = self.router_projection(source)
-        routes = self.experts.route(logits, num_valid_tokens=metadata.live_counts[:1])
-        routed = self.experts(source, routes.ids, routes.weights, router_logits=logits,
-                              selected_logits=routes.selected_logits, num_valid_tokens=metadata.live_counts[:1])
-        shared = self.mlp(source) if self.concurrent is None else self.concurrent.finish(pending, routed)
-        if not combine_output:
-            return routed, shared
-        return (routed.float() + shared.float()).to(self.partial_dtype)
+        return self._dispatch(source, overlap=self.concurrent_shared, launch_order=None,
+            num_valid_tokens=metadata.live_counts[:1], combine_output=combine_output, reduce_grouped=False)
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        bind_shared_expert_schedule(self, schedule)
+
+    def _run_schedule(self, source, *, schedule: str, num_valid_tokens: torch.Tensor, combine_output: bool = True):
+        if num_valid_tokens is None:
+            raise ValueError("PreparedFeedForward._run_schedule requires num_valid_tokens")
+        launch_order = schedule_launch_order(schedule)
+        overlap = None if launch_order is None else self._overlap_owner
+        if launch_order is not None and overlap is None:
+            raise ValueError(f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner")
+        return self._dispatch(source, overlap=overlap, launch_order=launch_order,
+            num_valid_tokens=num_valid_tokens, combine_output=combine_output, reduce_grouped=True)
+
+    def _schedule_plans(self):
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_projection, router_role="router", router=self.router,
+            experts=self.experts, shared=self.mlp,
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        # The trial has a single hidden-state destination, not a grouped TP reduction.
+        combine_output = self._trial_combine_output or getattr(self.experts, "grouped_output", False)
+        return build_moe_schedule_trial(
+            self, tokens=self._tokens, hidden=self._hidden, device=self._device,
+            plans=self._schedule_plans(), has_num_valid_tokens=True, live_arg_name="num_valid_tokens",
+            signature_kind="prefill" if self._prefill else "decode",
+            run_kwargs={"combine_output": combine_output},
+        )
 
 
 class PreparedDecoderLayer:
@@ -316,7 +444,8 @@ class PreparedDecoder:
     sample: bool = True
 
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, embedding_runtime,
-                 vocabulary_runtime, coordinator, session, name, workspace, overlap=True, vision=None, sample=True):
+                 vocabulary_runtime, coordinator, session, name, workspace, overlap=True, vision=None, sample=True,
+                 tune_overlap: bool = True):
         if not sample and mode != "prefill":
             raise ValueError("MiniMax M3 non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
@@ -348,7 +477,8 @@ class PreparedDecoder:
                             and PreparedAllReduceRMSNorm.fits(runtime, grouped) else None)
             feed_forward = PreparedFeedForward(layer, weights.config, scratch.normalized, scratch, metadata,
                 session=session, name=prefix + ".feed_forward", workspace=workspace, overlap=overlap,
-                route_output=route_output)
+                route_output=route_output, prefill=mode == "prefill", combine_output=not fused,
+                tune_overlap=tune_overlap)
             if fused:
                 prepared = PreparedDecoderLayer(attention, feed_forward, layer, scratch,
                     epsilon=c["rms_norm_eps"], runtime=runtime, coordinator=coordinator, session=session,

@@ -33,6 +33,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     PackedPrefillParameters,
     StreamOverlapParameters,
@@ -75,6 +76,8 @@ _NANO_SERVED_NAME = "NemoChonk-Nano-95B-A7B-Preview"
 _NANO_STORED_BYTES = 63_283_851_710
 # Sharded text backbone + MTP bytes; per-rank Pixtral vision weights (replicated front-end/adapter plus TP-sharded 30-layer tower) are tracked via RankCosts.vision_bytes.
 _NANO_DEVICE_BYTES = 59_944_620_478
+# Conservative 29% lossless CSF savings across 29 * 512 MXFP4 routed-expert block scales (2,919,235,584 B raw).
+_NANO_CSF_DEVICE_BYTES = _NANO_DEVICE_BYTES - 846_578_319
 _NANO_DRAFT_BYTES = 1_878_470_656
 # 28 backbone MoE layers + 1 cold MTP MoE layer x 512 MXFP4 experts (d_lat=768, d_ff=4096).
 _NANO_BACKBONE_OFFLOADED_EXPERT_BYTES = 47_915_728_896
@@ -99,6 +102,8 @@ _FLASH_SERVED_NAME = "NemoChonk-Flash-422B-A24B-Preview"
 _FLASH_STORED_BYTES = 258_257_436_246
 # Text backbone + MTP bytes; per-rank Pixtral vision weights (replicated front-end/adapter plus TP-sharded 30-layer tower) are tracked via RankCosts.vision_bytes.
 _FLASH_DEVICE_BYTES = 254_863_154_774
+# Conservative 29% lossless CSF savings across 37 * 512 MXFP4 routed-expert block scales (13,035,896,832 B raw).
+_FLASH_CSF_DEVICE_BYTES = _FLASH_DEVICE_BYTES - 3_780_410_081
 _FLASH_DRAFT_BYTES = 6_521_661_952
 # 36 backbone MoE layers + 1 cold MTP MoE layer x 512 MXFP4 experts (d_lat=1536, d_ff=7168).
 _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES = 215_620_780_032
@@ -221,6 +226,7 @@ def _nano_checkpoint(alias: str) -> Checkpoint:
         stored_bytes=_NANO_STORED_BYTES,
         device_bytes=_NANO_DEVICE_BYTES,
         draft_bytes=_NANO_DRAFT_BYTES,
+        scale_compressed_device_bytes={"csf": _NANO_CSF_DEVICE_BYTES},
         ranks=_NANO_RANKS,
         plain_ranks=_NANO_PLAIN_RANKS,
         served_model_name=_NANO_SERVED_NAME,
@@ -236,6 +242,7 @@ def _flash_checkpoint(alias: str) -> Checkpoint:
         stored_bytes=_FLASH_STORED_BYTES,
         device_bytes=_FLASH_DEVICE_BYTES,
         draft_bytes=_FLASH_DRAFT_BYTES,
+        scale_compressed_device_bytes={"csf": _FLASH_CSF_DEVICE_BYTES},
         ranks=_FLASH_RANKS,
         plain_ranks=_FLASH_PLAIN_RANKS,
         served_model_name=_FLASH_SERVED_NAME,
@@ -282,6 +289,20 @@ def _mxfp8_gdp_weight_savings(
     wo_bf16 = hidden_size * o_cols * 2
     wo_mx = mxfp8_packed_bytes(hidden_size, o_cols)
     return gdp_layers * ((qkv_bf16 - qkv_mx) + (wo_bf16 - wo_mx))
+
+
+def _bf12_lm_head_weight_savings(
+    world_size: int,
+    *,
+    hidden_size: int = _NANO_HIDDEN_SIZE,
+) -> int:
+    """Conservative per-rank device bytes saved by lossless BF12 + CSR lm_head packing."""
+    local_rows = _VOCAB_SIZE // world_size
+    bf16_bytes = local_rows * hidden_size * 2
+    # 12-bit dense payload (1.5 B/weight) plus int32 row_ptr and 4 MiB per-rank CSR headroom
+    # (cross-rank all_reduce(MAX) pads every rank to the maximum rank nnz).
+    bf12_bytes = (local_rows * hidden_size * 3) // 2 + (local_rows + 1) * 4 + (4 << 20)
+    return max(0, bf16_bytes - bf12_bytes)
 
 
 @dataclass(frozen=True)
@@ -568,6 +589,30 @@ class _Mistral5MixedPrefillParameters(MixedPrefillParameters):
 
 
 @dataclass(frozen=True)
+class LMHeadQuantizationParameters(ParameterGroup):
+    """Optional bit-exact BF12 + CSR packing for Mistral 5 vocabulary projection."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    lm_head_quantization: str | None = param(
+        None,
+        flag="--lm-head-quantization",
+        choices=("bf12",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
+        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",
+        status_label=lambda v: f"lm_head {v}" if v else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.lm_head_quantization == "bf12":
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--lm-head-quantization bf12 requires SM120 or SM121 GPUs")
+
+
+@dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5."""
 
@@ -584,6 +629,8 @@ class Mistral5Parameters(RecipeParameters):
         ),
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+    lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -642,6 +689,13 @@ class Mistral5Parameters(RecipeParameters):
                 raise UsageError(
                     "--gdp-quantization mxfp8 requires 128-aligned per-rank GDP dimensions "
                     f"(hidden={hidden_size}, wqkv_gate_rows={qkv_rows}, wo_cols={o_cols} at TP{context.world_size})"
+                )
+        if self.expert_scale_compression.encoding is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
+            if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError(
+                    "--expert-scale-compression csf is not supported with --enable-offload / --offload-extents-dir"
                 )
         if self.tiered_moe_offload.enabled:
             if self.tiered_moe_offload.predictor_weights is not None:
@@ -725,6 +779,8 @@ class Mistral5Parameters(RecipeParameters):
                 qkv_gate_rows=qkv_gate_rows,
                 out_cols=out_cols,
             )
+        if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
+            weights_bytes -= _bf12_lm_head_weight_savings(context.world_size, hidden_size=hidden_size)
         if self.uses_low_vram_host_mapped_weights(context):
             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
             world = max(1, context.world_size or 1)
@@ -885,6 +941,8 @@ RECIPE = Recipe(
 )
 
 __all__ = [
+    "GDPQuantizationParameters",
+    "LMHeadQuantizationParameters",
     "LocalSparkParameters",
     "Mistral5Parameters",
     "RECIPE",

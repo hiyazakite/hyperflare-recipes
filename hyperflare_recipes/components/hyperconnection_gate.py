@@ -10,10 +10,10 @@ from functools import partial
 import torch
 import triton
 import triton.language as tl
-from b12x._lib.utils.device import get_active_sm_count
 from b12x.gemm import hyperconnection_gate
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import (
+    get_active_sm_count,
     CompileJob,
     FrozenMapping,
     Knob,

@@ -282,3 +282,144 @@ def test_mamba_verification_uses_get_active_sm_count(monkeypatch):
         width=width, session=SimpleNamespace(), workspace=None, name="mamba.verify",
     )
     assert op.query.sms == 44
+
+
+def test_persistent_decode_trellismx_p8_uses_get_active_sm_count(monkeypatch):
+    import sys
+    from hyperflare_recipes.components import persistent_decode as pd_mod
+
+    seen_dev_ids = []
+    seen_sm_devs = []
+
+    fake_p8_moe = SimpleNamespace(
+        full_coupled=True,
+        deterministic_output=True,
+        launch_spec=lambda _cfg: SimpleNamespace(rp2_stride=64),
+    )
+    fake_attachment = SimpleNamespace(
+        runtime=fake_p8_moe,
+        contract=SimpleNamespace(
+            top_k=6,
+            hidden_size=5120,
+            intermediate_size=1152,
+            num_experts=32,
+            device=torch.device("cuda:0"),
+            bits=2,
+            rate_set=("k2",),
+            alphabet="e4m3",
+        ),
+        backend=SimpleNamespace(identity="p8_test", package="p8_pkg"),
+        options=SimpleNamespace(identity="opts_test"),
+        program_spec=lambda: SimpleNamespace(
+            mac_override=None,
+            grouped_tile_m=16,
+            csf_inline_scales=True,
+        ),
+    )
+    fake_entry = SimpleNamespace(require_live=lambda: fake_attachment)
+
+    def _fake_p8_default_config(_query, dev_id):
+        seen_dev_ids.append(dev_id)
+        return SimpleNamespace(fc1_warps=4, fc1_pipeline_stages=2)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    monkeypatch.setattr(
+        pd_mod,
+        "get_active_sm_count",
+        lambda dev: (seen_sm_devs.append(dev), 44)[1],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.moe._shared.p8.p8_native_kernel",
+        SimpleNamespace(
+            _select_arm=lambda _l_spec, _m: (False, True),
+            _use_fp16_route_output=lambda *_a: True,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.moe._shared.p8.plan",
+        SimpleNamespace(
+            arm_key=lambda *_a, **_kw: (0, 0, 16),
+            arm_capabilities=lambda *_a, **_kw: (True, False, False),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.moe.fused_moe.trellismx_p8",
+        SimpleNamespace(
+            TrellisMxP8Query=lambda **kw: SimpleNamespace(**kw),
+            _direct_tokens=lambda _spec: 8,
+            _p8_default_config=_fake_p8_default_config,
+            trellismx_p8_attachment=lambda _experts: fake_entry,
+        ),
+    )
+
+    cuda_dev = torch.device("cuda", 0)
+    res = pd_mod._inspect_trellismx_p8(
+        object(), tokens=4, hidden_size=5120, top_k=6, device=cuda_dev
+    )
+    assert res is not None
+    assert res[0] == "rp2"
+    assert res[1] == 64
+    assert res[2] is True
+    assert seen_sm_devs == [cuda_dev]
+    assert len(seen_dev_ids) == 1
+    assert seen_dev_ids[0].sm_count == 44
+    assert seen_dev_ids[0].compute_capability == (12, 0)
+
+    # Zero active SMs fails closed cleanly.
+    monkeypatch.setattr(pd_mod, "get_active_sm_count", lambda _dev: 0)
+    assert (
+        pd_mod._inspect_trellismx_p8(
+            object(), tokens=4, hidden_size=5120, top_k=6, device=cuda_dev
+        )
+        is None
+    )
+
+
+def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
+    import ast
+    import importlib
+    from pathlib import Path
+
+    from b12x.preparation import get_active_sm_count as public_get_active_sm_count
+
+    repo_root = Path(__file__).resolve().parents[2]
+    private_imports: list[str] = []
+    for sub in ("hyperflare_recipes", "tests"):
+        for fp in sorted((repo_root / sub).rglob("*.py")):
+            src = fp.read_text(encoding="utf-8")
+            if "get_active_sm_count" not in src:
+                continue
+            tree = ast.parse(src, filename=str(fp))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "b12x._lib.utils.device":
+                    if any(alias.name == "get_active_sm_count" for alias in node.names):
+                        private_imports.append(f"{fp.relative_to(repo_root)}:{node.lineno}")
+    assert private_imports == [], f"Private get_active_sm_count imports remain: {private_imports}"
+
+    # Verify top-level-importing production modules bind the exact public callable.
+    for mod_name in (
+        "hyperflare_recipes.components.dense_epilogues",
+        "hyperflare_recipes.components.expert_overlap",
+        "hyperflare_recipes.components.gdn_recovery",
+        "hyperflare_recipes.components.hyperconnection_combine",
+        "hyperflare_recipes.components.hyperconnection_decode_pdl",
+        "hyperflare_recipes.components.hyperconnection_gate",
+        "hyperflare_recipes.components.mamba_speculation",
+        "hyperflare_recipes.components.mega_attention",
+        "hyperflare_recipes.components.megamoe",
+        "hyperflare_recipes.components.megamoe_tiers",
+        "hyperflare_recipes.components.persistent_decode",
+        "hyperflare_recipes.components.shortlist_topk",
+        "hyperflare_recipes.components.vocabulary_topk",
+        "hyperflare_recipes.recipes.dots_ocr.cute_decode_megakernel",
+        "hyperflare_recipes.recipes.mistral5.localspark",
+        "hyperflare_recipes.recipes.nemotron_h.overlap_tuning",
+        "hyperflare_recipes.recipes.nemotron_parse.cute_decode_megakernel",
+        "hyperflare_recipes.recipes.ovis_ocr3.cute_decode_megakernel",
+    ):
+        mod = importlib.import_module(mod_name)
+        assert mod.get_active_sm_count is public_get_active_sm_count

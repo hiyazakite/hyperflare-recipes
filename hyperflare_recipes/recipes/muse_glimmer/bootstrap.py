@@ -70,6 +70,7 @@ from .weights import ModelWeights
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     parameters: MuseGlimmerParameters = RECIPE.parameters
+    context: int = 1_048_576
     devices: tuple[int, ...] = (0,)
     hosts: tuple[str, ...] | None = None
     draft_snapshot: Path | None = None

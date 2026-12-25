@@ -89,7 +89,7 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
     )
     assert len(nn_spec) == 6 and not callable(nn_spec[0])
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
 
     min_pc_sms = 4 if rank == 320 else 3
     if rows < 1024 or get_active_sm_count(device) < min_pc_sms:
@@ -271,7 +271,7 @@ def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, ran
     nn_spec = warmup_tiled_combine_down_no_norm(
         state1, block, inj, gain1, down_w1, comb_d, bot_d, eps=eps, has_next_injection=True
     )
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
 
     min_pc_sms = 4 if rank == 320 else 3
     if get_active_sm_count(device) < min_pc_sms:
@@ -1238,7 +1238,7 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
     fuse_mlp: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
     from cuda.bindings import driver as cuda_drv
     from ignition.preparation.compilation import compile_forward
 
@@ -1456,7 +1456,8 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     gate_col: int,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from b12x._lib.utils.device import get_active_sm_count, track_capture_min_compute_sms
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+    from b12x.preparation import get_active_sm_count
     from cuda.bindings import driver as cuda_drv
     from ignition.preparation.compilation import compile_forward
     import triton.compiler.compiler as triton_compiler
@@ -1936,7 +1937,7 @@ def test_sm121_pc_combine_down_runtime_clamped_grids_match_reference(
 ):
     """Launching the same compiled SM121 PC cubin across clamped grid sizes down to 1 + n_split
     preserves 2-block/SM occupancy and bit-exact parity without deadlock or recompilation."""
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
     from hyperflare_recipes.components import hyperconnection_combine as hc
     from hyperflare_recipes.components.hyperconnection_combine import (
         launch_tiled_combine_down,

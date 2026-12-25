@@ -80,7 +80,6 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .frontend import chat_template_asset
@@ -89,7 +88,7 @@ from .contract import VISION_FRONTEND, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
 from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
 from .speculative import PreparedContext, PreparedMixedRound, PreparedRound
-from .vision import PreparedVision, VisionMetadata, VisionScratch
+from .vision import VISION_TOWER_REQUIREMENT, PreparedVision, VisionMetadata, VisionScratch
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import ModelWeights
 from .recipe import Gemma4Parameters, RECIPE
@@ -398,10 +397,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
 
         release_page_cache(manifest.shard_paths)
     if not (config.language_model_only or config.image_concurrency == 0) and weights.vision is None:
-        raise ValueError(
-            "Gemma 4 vision requires a checkpoint carrying the 27-layer 1152-dim standardized vision tower; "
-            "pass --language-model-only for text-only export"
-        )
+        raise ValueError(f"{VISION_TOWER_REQUIREMENT}; pass --language-model-only for text-only export")
     if weights.vision is not None:
         needed = VISION_FRONTEND["image_tokens"]["span"]["max_tokens"]
         if config.prefill_chunk_size < needed:
@@ -608,7 +604,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
 
             vision_scratch_pool = nullcontext() if core_storage is None else core_storage.scratch_pool()
             with vision_scratch_pool:
-                vision_scratch = VisionScratch.allocate(max(PATCH_CAPACITIES), device, text_hidden=weights.config.hidden)
+                vision_scratch = VisionScratch.allocate(
+                    max(PATCH_CAPACITIES), device, text_hidden=weights.config.hidden,
+                    vision_config=weights.config.vision_config,
+                )
             vision_config = Gemma4VisionConfig.from_dict(weights.config.vision_config)
             text_config = Gemma4TextConfig.from_dict(weights.config.text)
             for capacity in reversed(PATCH_CAPACITIES):

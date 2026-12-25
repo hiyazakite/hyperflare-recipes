@@ -273,6 +273,23 @@ def _speculation_memory(config, shapes, packed_shapes):
     return report
 
 
+def _tune_shared_expert_schedules(session, tuning, *, compile_decoder, coordinator, config, core_storage, progress):
+    from hyperflare_recipes.components.expert_overlap import (
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+    from hyperflare_recipes.components.weights import transient_storage_context
+
+    if not compile_decoder or not has_shared_expert_schedule_targets(session):
+        return
+    with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
+        tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+            session, coordinator=coordinator, cache_root=config.kernel_cache,
+        )
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
@@ -448,7 +465,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             runtime=prefill_collective if mode == "prefill" else collective,
                             embedding_runtime=embedding_collective, vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator, session=session, name=name, workspace=arena,
-                            overlap=config.stream_overlap, sample=sample)
+                            overlap=config.stream_overlap, sample=sample, tune_overlap=config.compile_decoder)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and config.vision else None)
                         context = None
@@ -470,7 +487,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 owner = copy(speculation)
                 declaration_owners.append(owner)
                 owner.forwards = SimpleNamespace(
-                    decoder=partial(_target_decoder, overlap=config.stream_overlap),
+                    decoder=partial(_target_decoder, overlap=config.stream_overlap, tune_overlap=config.compile_decoder),
                     context=partial(PreparedContext, runtime=embedding_collective,
                         coordinator=coordinator),
                     draft=partial(PreparedDraft, block=weights.config.draft.block_size),
@@ -525,6 +542,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     declaration_owners.clear()
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+    _tune_shared_expert_schedules(session, tuning, compile_decoder=config.compile_decoder,
+        coordinator=coordinator, config=config, core_storage=core_storage, progress=progress)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()
 

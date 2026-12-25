@@ -805,7 +805,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     swiglu_limit=text["swiglu_limit"],
                     device=self.device,
                     manifest_sha256=self.trellismx_source.manifest_sha256,
-                    options=ds41_inline_csf_options(),
+                    options=ds41_inline_csf_options(local_intermediate=interval[1] - interval[0]),
                 )
                 # Unmap any safe_open mmap VMAs retained by consumed payload tensors before POSIX_FADV_DONTNEED.
                 release_trellismx_layer_page_cache(

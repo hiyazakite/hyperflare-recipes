@@ -1985,6 +1985,7 @@ def _make_fake_spec_owner(max_batch: int = 32, hidden: int = 64):
         ),
         pool=SimpleNamespace(last_hidden=torch.zeros((cap, hidden), dtype=torch.bfloat16)),
         frame=torch.tensor([0], dtype=torch.int32),
+        sequence=torch.tensor([7], dtype=torch.int64),
         weights=SimpleNamespace(
             draft=SimpleNamespace(),
             config=SimpleNamespace(text={"hidden_size": hidden}),
@@ -2389,3 +2390,234 @@ def test_typed_policy_controls_and_clean_fallbacks():
         setattr(dec_fb, attr, val)
         gen_fb = _FakePreparedGeneration(dec_fb, _FakeBatch(8, 8))
         assert wrap_staged_forward(gen_fb, kind="decode", name="decode8") is gen_fb
+
+
+@pytest.mark.parametrize("packed_mode", [True, False])
+@pytest.mark.parametrize(
+    "vocabulary_parallel,use_compact",
+    [(False, False), (True, False), (True, True)],
+)
+@pytest.mark.parametrize("with_grammar", [True, False])
+def test_speculative_staged_grammar_delivery_publish_and_row_offsets(
+    monkeypatch,
+    packed_mode: bool,
+    vocabulary_parallel: bool,
+    use_compact: bool,
+    with_grammar: bool,
+):
+    from hyperflare_recipes.recipes.deepseek41 import staged as ds41_staged
+
+    batch = 2
+    source_width = 4 if packed_mode else 2
+    target_width = 6 if packed_mode else 2
+    tokens = batch * target_width
+    owner = _make_fake_spec_owner(max_batch=batch)
+    owner.inputs.query_lengths[:batch].fill_(target_width)
+
+    fake_gd = (
+        SimpleNamespace(
+            last_commit_seq=torch.zeros((owner.requests.capacity,), dtype=torch.int64),
+            last_emitted_count=torch.zeros((owner.requests.capacity,), dtype=torch.int32),
+            last_emitted_tokens=torch.full((owner.requests.capacity, 8), -1, dtype=torch.int64),
+            mailbox=SimpleNamespace(device_view=torch.zeros((16,), dtype=torch.int64)),
+        )
+        if with_grammar
+        else None
+    )
+
+    published_calls: list[tuple] = []
+
+    def _record_publish(*args):
+        published_calls.append(args)
+
+    monkeypatch.setattr(ds41_staged, "publish_grammar_proposals", _record_publish)
+
+    target_row_offsets: list[torch.Tensor | None] = []
+
+    class _StrictGrammarTargetOp:
+        def __init__(self, b: int, w: int, gd):
+            self.layout = {}
+            self.batch = b
+            self.width = w
+            self.grammar_delivery = gd
+            self._has_row_offsets = gd is not None
+            self.has_raw_lse = False
+
+        def run(self, *args, **kwargs):
+            row_offsets = kwargs.get("row_offsets")
+            if (row_offsets is not None) != self._has_row_offsets:
+                raise ValueError("row_offsets must match the prepared grammar_delivery contract")
+            target_row_offsets.append(None if row_offsets is None else row_offsets.clone())
+            if vocabulary_parallel:
+                logits = args[0]
+                probs = torch.full((self.batch, self.width, 8), 0.125, dtype=torch.float32, device=logits.device)
+                valid = torch.ones((self.batch, self.width), dtype=torch.bool, device=logits.device)
+                return probs, valid, None
+            scratch, logits = args[0], args[1]
+            scratch["probabilities"] = logits[:, :, :8].softmax(-1)
+            scratch["valid"] = torch.ones((self.batch, self.width), dtype=torch.bool, device=logits.device)
+            return None
+
+    class _StrictVerifyOp:
+        def __init__(self, b: int):
+            self.layout = {}
+            self.batch = b
+
+        def run(self, *args, **kwargs):
+            del args, kwargs
+            return _FakeAcceptance(
+                valid=torch.ones((self.batch,), dtype=torch.bool),
+                output=torch.ones((self.batch,), dtype=torch.int32),
+            )
+
+    target = _FakePackedTarget(owner, batch, target_width, tokens, generate_proposals=not packed_mode)
+    target.vocabulary_parallel = vocabulary_parallel
+    target.use_compact_target_logits = use_compact
+    target.target_mass_shape = (batch, target_width, 1)
+    target.draft_mass_shape = (batch, target_width - 1, 1)
+    target.compilation_variant = "grammar" if with_grammar else "shared"
+    target.operations = (
+        _StrictGrammarTargetOp(batch, target_width, fake_gd),
+        (),
+        _StrictVerifyOp(batch),
+        _FakeCommitOp(batch),
+    )
+
+    if packed_mode:
+        source = _FakePackedProposalSource(owner, batch, source_width)
+        forward = _FakePackedRound(source, target)
+        forward.compilation_variant = target.compilation_variant
+        staged = wrap_staged_forward(
+            forward,
+            kind="speculative",
+            name=f"packed-speculative{batch}x{target_width}-drafts{source_width - 1}-tokens{tokens}",
+        )
+        assert isinstance(staged, StagedPackedSpeculativeForward)
+    else:
+        staged = wrap_staged_forward(target, kind="speculative", name=f"speculative{batch}x{target_width}")
+        assert isinstance(staged, StagedParallelDraftForward)
+
+    stages = staged.compiled_stages()
+    assert stages is not None
+
+    slots_map: dict[str, tuple[torch.Tensor, ...]] = {}
+    for stage in stages:
+        in_args: list[torch.Tensor] = []
+        for ref in (stage.reads or ()):
+            if isinstance(ref, tuple):
+                slot_name, slice_idx = ref
+                in_args.extend(item[slice_idx] for item in slots_map[slot_name])
+            else:
+                in_args.extend(slots_map[ref])
+        out = stage.forward(*in_args) if in_args else stage.forward()
+        if stage.writes:
+            pos = 0
+            for slot_name, count in stage.writes:
+                slots_map[slot_name] = tuple(out[pos : pos + count])
+                pos += count
+            assert pos == len(out)
+
+    assert len(target_row_offsets) == 1
+    expected_len = source_width if packed_mode else target_width
+    expected_offsets = torch.arange(batch, dtype=torch.int32) * expected_len
+    if with_grammar:
+        assert len(published_calls) == 1
+        pub = published_calls[0]
+        assert torch.equal(pub[0], owner.inputs.row_slot_ids[:batch])
+        assert torch.equal(pub[1], owner.inputs.row_generations[:batch])
+        assert torch.equal(pub[2], expected_offsets)
+        assert torch.equal(pub[3], torch.full((batch,), expected_len, dtype=torch.int32))
+        assert torch.equal(pub[4], owner.inputs.live_rows)
+        assert torch.equal(pub[5], torch.tensor([batch * expected_len], dtype=torch.int32))
+        assert pub[6].shape == (batch, target_width - 1)
+        assert pub[7] is owner.requests.generation
+        assert pub[8] is owner.requests.status
+        assert pub[9] is fake_gd.last_commit_seq
+        assert pub[10] is fake_gd.last_emitted_count
+        assert pub[11] is fake_gd.last_emitted_tokens
+        assert pub[12] is fake_gd.mailbox.device_view
+        assert pub[13] is owner.sequence
+        assert target_row_offsets[0] is not None
+        assert torch.equal(target_row_offsets[0], expected_offsets)
+    else:
+        assert published_calls == []
+        assert target_row_offsets[0] is None
+
+
+def test_deepseek41_staged_grammar_cache_keys_distinct():
+    owner = _make_fake_spec_owner(max_batch=2)
+    fake_gd = SimpleNamespace(mailbox=SimpleNamespace(device_view=torch.zeros((4,), dtype=torch.int64)))
+
+    for packed_mode in (True, False):
+        w = 4 if packed_mode else 2
+        tok = 2 * w
+        t_no = _FakePackedTarget(owner, 2, w, tok, generate_proposals=not packed_mode)
+        t_gd = _FakePackedTarget(owner, 2, w, tok, generate_proposals=not packed_mode)
+        t_no.compilation_variant = "shared"
+        t_gd.compilation_variant = "shared"
+        t_gd.operations[0].grammar_delivery = fake_gd
+        if packed_mode:
+            src = _FakePackedProposalSource(owner, 2, w)
+            f_no = _FakePackedRound(src, t_no)
+            f_gd = _FakePackedRound(src, t_gd)
+            f_no.compilation_variant = "shared"
+            f_gd.compilation_variant = "shared"
+            st_no = wrap_staged_forward(
+                f_no, kind="speculative", name=f"packed-speculative2x{w}-drafts{w-1}-tokens{tok}"
+            ).compiled_stages()
+            st_gd = wrap_staged_forward(
+                f_gd, kind="speculative", name=f"packed-speculative2x{w}-drafts{w-1}-tokens{tok}"
+            ).compiled_stages()
+            assert st_no[1].key != st_gd[1].key
+            assert st_no[-1].key != st_gd[-1].key
+        else:
+            st_no = wrap_staged_forward(t_no, kind="speculative", name=f"speculative2x{w}").compiled_stages()
+            st_gd = wrap_staged_forward(t_gd, kind="speculative", name=f"speculative2x{w}").compiled_stages()
+            assert st_no[0].key != st_gd[0].key
+            assert st_no[-1].key != st_gd[-1].key
+
+    pol_cap512 = DeepSeek41TP3Policy(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        prefill=PrefillSchedulePolicy(staged_compile=True, staged_row_shard_max_tokens=512),
+    )
+
+    def _build_term(has_gd: bool, *, sample: bool = True, asym_variant: str | None = None):
+        dec = _build_ds41_row_shard_decoder(
+            tokens=768, encoder_only=False, with_suffix128=True, hidden=64, policy=pol_cap512
+        )
+        batch = _FakeBatch(768, 1)
+        if has_gd:
+            batch.requests.grammar_delivery = fake_gd
+        gen = _FakePreparedGeneration(dec, batch, sample=sample, with_context=True)
+        if has_gd and sample:
+            gen.completion.grammar_delivery = fake_gd
+            gen.compilation_variant = "sample.g"
+        if asym_variant is not None:
+            dec.is_asym_row_shard = True
+            gen.compilation_variant = f"{gen.compilation_variant}.{asym_variant}"
+        return wrap_staged_forward(
+            gen, kind="terminal_prefill", name="terminal_prefill768", policy=pol_cap512
+        ).compiled_stages()
+
+    stages_no_gd = _build_term(False)
+    stages_with_gd = _build_term(True)
+    assert stages_no_gd[0].key.startswith("ds41_rs_mono_enc_c768_")
+    assert stages_no_gd[0].key != stages_with_gd[0].key
+    assert stages_no_gd[0].template_key != stages_with_gd[0].template_key
+    assert stages_no_gd[-1].key.startswith("ds41_suffix128_tail_")
+    assert stages_no_gd[-1].key != stages_with_gd[-1].key
+    assert stages_no_gd[-1].template_key != stages_with_gd[-1].template_key
+
+    stages_nosamp_no_gd = _build_term(False, sample=False)
+    stages_nosamp_with_gd = _build_term(True, sample=False)
+    assert stages_nosamp_no_gd[0].template_key == stages_nosamp_with_gd[0].template_key
+    assert stages_nosamp_no_gd[-1].template_key == stages_nosamp_with_gd[-1].template_key
+
+    asym_no_gd = _build_term(False, asym_variant="rank2")
+    asym_with_gd = _build_term(True, asym_variant="rank2")
+    assert asym_no_gd[0].variant == "sample.rank2"
+    assert asym_with_gd[0].variant == "sample.g.rank2"
+    assert asym_no_gd[0].template_key != asym_with_gd[0].template_key

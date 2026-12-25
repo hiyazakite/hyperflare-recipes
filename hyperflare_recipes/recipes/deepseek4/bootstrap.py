@@ -246,6 +246,25 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage):
     return collective, prefill, vocabulary, markov
 
 
+def _tune_shared_expert_schedules(
+    session, tuning, *, compile_decoder, coordinator, config, core_storage, progress
+):
+    from hyperflare_recipes.components.expert_overlap import (
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+    from hyperflare_recipes.components.weights import transient_storage_context
+
+    if not compile_decoder or not has_shared_expert_schedule_targets(session):
+        return
+    with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
+        tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+            session, coordinator=coordinator, cache_root=config.kernel_cache,
+        )
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -328,8 +347,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         session.__enter__()
         session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
         examples = {}
-        dspark_forwards = replace(FORWARDS, decoder=partial(FORWARDS.decoder, examples=examples),
-                           draft=partial(FORWARDS.draft, examples=examples))
+        dspark_forwards = replace(
+            FORWARDS,
+            decoder=partial(FORWARDS.decoder, examples=examples, tune_overlap=config.compile_decoder),
+            draft=partial(FORWARDS.draft, examples=examples, tune_overlap=config.compile_decoder),
+        )
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
         prefill_storage = Scratch.allocate(config.prefill_chunk_size, 1, shard.world_size, device, blocks=blocks)
@@ -436,6 +458,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             workspace=arena,
                             examples=examples,
                             sample=sample,
+                            tune_overlap=config.compile_decoder,
                         )
                         batch = PreparedBatch(
                             inputs,
@@ -577,6 +600,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     scratch.clear()
     vision_storage.clear()
     del prefill_storage, decoder_storage, storage, decoder, batch, encoder
+    _tune_shared_expert_schedules(
+        session,
+        tuning,
+        compile_decoder=config.compile_decoder,
+        coordinator=coordinator,
+        config=config,
+        core_storage=core_storage,
+        progress=progress,
+    )
     arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages

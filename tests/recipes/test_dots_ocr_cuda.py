@@ -14,7 +14,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from b12x._lib.utils.device import get_active_sm_count, track_capture_min_compute_sms
+from b12x._lib.utils.device import track_capture_min_compute_sms
+from b12x.preparation import get_active_sm_count
 from b12x.quantization import mxfp8
 from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
 from hyperflare_recipes.recipes.dots_ocr import cute_decode_megakernel as mg

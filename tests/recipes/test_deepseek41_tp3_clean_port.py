@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import inspect
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2188,3 +2189,53 @@ def test_release_core_storage_preparation_caches_rotates_pool_on_tight_tp3(monke
     assert cs.pool is not old_pool
     assert cs.pool.id in cs._preparation_pools
     assert events == ["sync", "exit:old", "enter:pool:new_pool", "empty_cache"]
+
+
+def test_resolve_fused_feedback_sm120_and_sm121_gating(monkeypatch):
+    """Verify fused three-tap residual feedback enables on SM120 and SM121 for TP2/TP3 verify."""
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds_decoder
+
+    cuda_dev = torch.device("cuda:0")
+    base = dict(
+        concatenated_feedback=True,
+        mode="verify",
+        aux_layers=(1, 14, 27),
+        world=3,
+        auxiliary_tokens=64,
+        device=cuda_dev,
+    )
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(ds_decoder.torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert ds_decoder.resolve_fused_feedback(**base) is True
+        assert ds_decoder.resolve_fused_feedback(**{**base, "world": 2}) is True
+        assert ds_decoder.resolve_fused_feedback(**{**base, "world": 4}) is False
+        assert ds_decoder.resolve_fused_feedback(**{**base, "mode": "decode"}) is False
+        assert ds_decoder.resolve_fused_feedback(**{**base, "device": torch.device("cpu")}) is False
+
+    monkeypatch.setattr(ds_decoder.torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    assert ds_decoder.resolve_fused_feedback(**base) is False
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+@torch.no_grad()
+def test_concatenate_stream_means_cuda_bit_exact_parity():
+    """Verify Triton `_three_tap_mean` matches ATen `_mean_four_streams_bf16` bit-exactly."""
+    from hyperflare_recipes.recipes.deepseek41.draft_feedback import concatenate_stream_means
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("fused_feedback targets SM120/SM121")
+
+    for rows in (8, 16, 32, 64, 128):
+        gen = torch.Generator(device=device).manual_seed(7000 + rows)
+        residuals = [
+            torch.randn((rows, 4, 5120), device=device, dtype=torch.bfloat16, generator=gen)
+            for _ in range(3)
+        ]
+        ref = torch.cat([_mean_four_streams_bf16(r) for r in residuals], dim=1)
+        out = concatenate_stream_means(residuals)
+        assert torch.equal(out, ref), f"bit-exact mismatch at rows={rows}"

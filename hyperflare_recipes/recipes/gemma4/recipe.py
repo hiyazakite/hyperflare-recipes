@@ -34,7 +34,16 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     PackedPrefillParameters,
 )
-from .config import PAGE_TOKENS, VISION_FEATURES, VISION_MAX_IMAGES, VISION_UPLOAD_BYTES, vision_tower_bytes
+from .config import (
+    PAGE_TOKENS,
+    VISION_CLIPPED_HIDDEN,
+    VISION_CLIPPED_TOWER_BYTES,
+    VISION_FEATURES,
+    VISION_HIDDEN,
+    VISION_MAX_IMAGES,
+    VISION_UPLOAD_BYTES,
+    vision_tower_bytes,
+)
 
 
 def _checkpoint_supports_vision(checkpoint: Any) -> bool:
@@ -52,10 +61,13 @@ def _vision_supported(context: ParameterContext | None) -> bool:
 _GRAPH_BYTES = 4 << 30
 
 
-def _vision_costs(text_hidden: int) -> dict[str, int]:
+def _vision_costs(
+    text_hidden: int, *, vision_hidden: int = VISION_HIDDEN, tower_bytes: int | None = None
+) -> dict[str, int]:
     """Return resident BF16 vision tower + upload and pooled feature slot byte costs."""
+    weights = vision_tower_bytes(text_hidden, vision_hidden=vision_hidden, tower_bytes=tower_bytes)
     return {
-        "vision_bytes": vision_tower_bytes(text_hidden) + VISION_UPLOAD_BYTES,
+        "vision_bytes": weights + VISION_UPLOAD_BYTES,
         "vision_slot_bytes": VISION_FEATURES * text_hidden * 2,
     }
 
@@ -66,8 +78,12 @@ def _ranks(
     tp4: tuple[int, int],
     *,
     text_hidden: int | None = None,
+    vision_hidden: int = VISION_HIDDEN,
+    tower_bytes: int | None = None,
 ):
-    extra = _vision_costs(text_hidden) if text_hidden is not None else {}
+    extra = {} if text_hidden is None else _vision_costs(
+        text_hidden, vision_hidden=vision_hidden, tower_bytes=tower_bytes
+    )
     return {
         1: RankCosts(*tp1, _GRAPH_BYTES, **extra),
         2: RankCosts(*tp2, _GRAPH_BYTES, **extra),
@@ -75,8 +91,14 @@ def _ranks(
     }
 
 
-_E2B_RANKS = _ranks((3_542_272, 393_216), (3_542_272, 393_216), (3_542_272, 393_216))
-_E4B_RANKS = _ranks((11_539_712, 1_048_576), (5_772_544, 524_288), (5_772_544, 524_288))
+_E2B_RANKS = _ranks(
+    (3_542_272, 393_216), (3_542_272, 393_216), (3_542_272, 393_216),
+    text_hidden=1536, vision_hidden=VISION_CLIPPED_HIDDEN, tower_bytes=VISION_CLIPPED_TOWER_BYTES,
+)
+_E4B_RANKS = _ranks(
+    (11_539_712, 1_048_576), (5_772_544, 524_288), (5_772_544, 524_288),
+    text_hidden=2560, vision_hidden=VISION_CLIPPED_HIDDEN, tower_bytes=VISION_CLIPPED_TOWER_BYTES,
+)
 _12B_RANKS = _ranks((168_828_672, 1_048_576), (84_942_592, 1_048_576), (42_999_552, 1_048_576))
 _26B_RANKS = _ranks((106_174_208, 1_310_720), (53_090_048, 655_360), (26_875_648, 655_360), text_hidden=2816)
 _31B_RANKS = _ranks((424_684_288, 5_242_880), (212_347_648, 2_621_440), (106_179_328, 1_310_720), text_hidden=5376)
@@ -94,7 +116,12 @@ def _ranks_for_config(config, *, vision: bool) -> dict[int, RankCosts]:
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from .pool import continuation_layout, page_bytes
 
-    extra = _vision_costs(config.hidden) if vision else {}
+    extra = {}
+    if vision:
+        from .vision import _require_vision_tower_spec
+
+        spec = _require_vision_tower_spec(config.vision_config)
+        extra = _vision_costs(config.hidden, vision_hidden=spec.hidden_size, tower_bytes=spec.tower_bytes)
     ranks: dict[int, RankCosts] = {}
     for world_size in (1, 2, 4):
         shard = TensorParallelShard(0, world_size)
@@ -132,7 +159,8 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     draft_bytes = _DRAFT_BYTES_BY_HIDDEN.get(config.hidden, replacement.draft_bytes)
     device_bytes = replacement.device_bytes
     if vision:
-        tower_bytes = vision_tower_bytes(config.hidden)
+        # Only the replicated weights, not the runtime upload buffer, are in the checkpoint.
+        tower_bytes = ranks[1].vision_bytes - VISION_UPLOAD_BYTES
         if replacement.stored_bytes > tower_bytes:
             device_bytes = (replacement.stored_bytes - tower_bytes) + draft_bytes
     updated = replace(

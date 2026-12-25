@@ -135,6 +135,23 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width in self.speculative_shapes), default=1)
 
 
+def _tune_shared_expert_schedules(session, tuning, *, compile_decoder, coordinator, config, core_storage, progress):
+    from hyperflare_recipes.components.expert_overlap import (
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+    from hyperflare_recipes.components.weights import transient_storage_context
+
+    if not compile_decoder or not has_shared_expert_schedule_targets(session):
+        return
+    with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
+        tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+            session, coordinator=coordinator, cache_root=config.kernel_cache,
+        )
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
@@ -223,7 +240,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         speculation = None
         if config.mtp:
             speculation = SimpleNamespace(weights=weights, pool=pool, inputs=inputs, requests=requests, scratch=decode_storage,
-                draft_scratch=draft_storage,
+                draft_scratch=draft_storage, tune_overlap=config.compile_decoder,
                 session=session, workspace=arena, collectives=collectives, overlap=config.stream_overlap,
                 completion=completion, frame=frame, sequence=sequence, rng=SpeculativeRngState.allocate(device, capacity=slots),
                 offset=torch.zeros(slots, dtype=torch.int64, device=device),
@@ -256,7 +273,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     execution_collectives = dict(collectives, runtime=prefill_collective if mode == "prefill" else collective)
                     decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
                         scoring=scoring if kind == "scored_prefill" else None, vision=vision_state,
-                        session=session, name=name, workspace=arena, overlap=config.stream_overlap, buffers=private, **execution_collectives)
+                        session=session, name=name, workspace=arena, overlap=config.stream_overlap,
+                        tune_overlap=config.compile_decoder, buffers=private, **execution_collectives)
                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                         validate_prefill=vision_state.validate_prefill if mode == "prefill" else None, buffers=private)
                     context = partial(PreparedFeedback, scratch=scratch, vision=vision_state, buffers=private, **execution_collectives)
@@ -297,6 +315,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+    _tune_shared_expert_schedules(session, tuning, compile_decoder=config.compile_decoder, coordinator=coordinator,
+                                  config=config, core_storage=core_storage, progress=progress)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if config.compile_decoder:
         scratch_pool.release_backing()

@@ -888,8 +888,9 @@ def test_prefill_decoder_vision_inject_and_staged_sliding_parity(kv_dtype):
         decoder.embed_scale = torch.tensor(1.0, dtype=torch.bfloat16, device=device)
         decoder.ple_embedding = None
         decoder.vision = vision_state
-        decoder.image_token = IMAGE_TOKEN
-        decoder.config = SimpleNamespace(sliding_window=WINDOW)
+        decoder.config = SimpleNamespace(
+            sliding_window=WINDOW, text={"use_bidirectional_attention": "vision"}
+        )
         decoder.mode = "prefill"
         decoder.sample = False
         decoder.scoring = None

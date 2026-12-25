@@ -202,7 +202,7 @@ RECIPE = Recipe(
             expansion_bytes=_EMBEDDING_EXPANSION,
         ),
     ),
-    context=262_144,
+    context=1_048_576,
     page_tokens=PAGE_TOKENS,
     verification_rows=0,
     parameters=MuseGlimmerParameters(

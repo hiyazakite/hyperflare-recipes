@@ -194,7 +194,7 @@ class DraftWeightLoader(DirectWeightLoader):
 
 
 def should_load_vision(config: ModelConfig, tensors, *, language_model_only: bool = False) -> bool:
-    """Return whether ``ModelWeights.load`` should attach the 27-layer Gemma 4 vision tower."""
+    """Return whether ``ModelWeights.load`` should attach a supported Gemma 4 vision tower."""
     if language_model_only or "model.vision_tower.patch_embedder.input_proj.weight" not in tensors:
         return False
     from .vision import supports_vision_config

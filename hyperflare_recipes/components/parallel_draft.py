@@ -15,6 +15,7 @@ import triton.language as tl
 from ignition.preparation.persistent import persistent_copy
 
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from .draft_sampling import (
     DRAFT_CANDIDATES,
@@ -886,11 +887,20 @@ class PreparedParallelDraftRound:
             commit.logprobs.release_logits()
         self.decoder.release_outputs()
         self.operations = target, proposals, verify, commit
-        self.compilation_variant = (
+        base_variant = (
             "grammar"
             if (target is not None and getattr(target, "grammar_delivery", None) is not None)
             or getattr(commit, "grammar_delivery", None) is not None
             else "shared"
+        )
+        decoder_head = getattr(self.decoder, "head", None)
+        if decoder_head is None:
+            decoder_head = getattr(self.decoder, "lm_head", None)
+        draft_head = getattr(self.draft, "head", None)
+        if draft_head is None:
+            draft_head = getattr(self.draft, "lm_head", None)
+        self.compilation_variant = with_bf12_csr_compilation_variant(
+            base_variant, decoder_head, draft_head
         )
         self._release_examples()
 
@@ -1039,11 +1049,20 @@ class PreparedParallelDraftRound:
             **grammar_kw)
         commit.prepare()
         self.operations = target, (), verify, commit
-        self.compilation_variant = (
+        base_variant = (
             "grammar"
             if (target is not None and getattr(target, "grammar_delivery", None) is not None)
             or getattr(commit, "grammar_delivery", None) is not None
             else "shared"
+        )
+        decoder_head = getattr(self.decoder, "head", None)
+        if decoder_head is None:
+            decoder_head = getattr(self.decoder, "lm_head", None)
+        draft_head = getattr(self.draft, "head", None)
+        if draft_head is None:
+            draft_head = getattr(self.draft, "lm_head", None)
+        self.compilation_variant = with_bf12_csr_compilation_variant(
+            base_variant, decoder_head, draft_head
         )
         self.decoder.release_outputs()
         self._release_examples()

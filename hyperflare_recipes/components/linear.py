@@ -83,6 +83,12 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    from hyperflare_recipes.components.bf12_csr import is_bf12_csr_weight
+
+    if is_bf12_csr_weight(weight):
+        raise TypeError(
+            f"{name}: BF12CSRLinearWeight must be prepared through BF12CSRProjection or PreparedVocabularyProjection"
+        )
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,

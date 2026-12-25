@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
 import json
@@ -1259,16 +1259,26 @@ def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> N
             .reshape(experts, hidden, w2_row_bytes)
         )
 
-    old_w13_p = p8_rt.w13_csf_payload
-    w13_storage = persistent_copy(old_w13_p.storage)
-    p8_rt.w13_csf_payload = dataclasses.replace(old_w13_p, storage=w13_storage)
-    del old_w13_p
-    old_w2_p = p8_rt.w2_csf_payload
-    w2_storage = persistent_copy(old_w2_p.storage)
-    p8_rt.w2_csf_payload = dataclasses.replace(old_w2_p, storage=w2_storage)
-    del old_w2_p
-    p8_rt.w13_sfb = w13_storage.view(torch.int32).reshape(-1)
-    p8_rt.w2_sfb = w2_storage.view(torch.int32).reshape(-1)
+    old_w13_p = getattr(p8_rt, "w13_csf_payload", None)
+    if old_w13_p is not None:
+        w13_storage = persistent_copy(old_w13_p.storage)
+        p8_rt.w13_csf_payload = dataclasses.replace(old_w13_p, storage=w13_storage)
+        del old_w13_p
+        p8_rt.w13_sfb = w13_storage.view(torch.int32).reshape(-1)
+    elif p8_rt.w13_sfb is not None:
+        old_w13_sfb = p8_rt.w13_sfb
+        p8_rt.w13_sfb = persistent_copy(old_w13_sfb)
+        del old_w13_sfb
+    old_w2_p = getattr(p8_rt, "w2_csf_payload", None)
+    if old_w2_p is not None:
+        w2_storage = persistent_copy(old_w2_p.storage)
+        p8_rt.w2_csf_payload = dataclasses.replace(old_w2_p, storage=w2_storage)
+        del old_w2_p
+        p8_rt.w2_sfb = w2_storage.view(torch.int32).reshape(-1)
+    elif p8_rt.w2_sfb is not None:
+        old_w2_sfb = p8_rt.w2_sfb
+        p8_rt.w2_sfb = persistent_copy(old_w2_sfb)
+        del old_w2_sfb
     p8_rt.w13_scale_mx = p8_rt.w13_sfb
     p8_rt.w2_scale_mx = p8_rt.w2_sfb
     if include_streams and torch.cuda.is_available():
@@ -1294,7 +1304,8 @@ def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> N
         for t in (p8_rt.w13_stream, p8_rt.w2_stream):
             record_numeric_tensor(t)
     for t in (p8_rt.w13_sfb, p8_rt.w2_sfb):
-        record_numeric_tensor(t)
+        if t is not None:
+            record_numeric_tensor(t)
 
 
 def _trellismx_p8_runtime(prepared: Any) -> Any | None:
@@ -2978,6 +2989,13 @@ class TieredExpertExtentPacker:
             dummy_min_bytes = trellis_min_dummy_pool_bytes(E, H, inter)
             with retained_storage_context(), temporary_expert_loading():
                 self._trellis_dummy_pool = torch.empty((dummy_min_bytes,), dtype=torch.uint8, device=device)
+        eff_options = options
+        if eff_options is not None and inter % 128 != 0:
+            eff_options = replace(
+                eff_options,
+                csf_inline_scales=False,
+                small_m_scheduler=False,
+            )
         with layer_transient_scope():
             p8_rt = P8NativeTPMoE(
                 P8TensorSource(scale_tensors, metadata),
@@ -2989,7 +3007,7 @@ class TieredExpertExtentPacker:
                 hidden=H,
                 intermediate=inter,
                 swiglu_limit=float(swiglu_limit),
-                options=options,
+                options=eff_options,
                 external_stream_pool=self._trellis_dummy_pool,
             )
             del scale_tensors

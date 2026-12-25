@@ -37,7 +37,15 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
-from .tp3_policy import DeepSeek41TP3Policy
+from .tp3_policy import (
+    DeepSeek41TP3Policy,
+    SUPPORTED_DCP_DEGREES,
+    dcp_page_tokens,
+    is_dcp_roce_topology,
+    is_sm121_topology,
+    validate_dcp_degree,
+    validate_dcp_topology,
+)
 
 
 def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
@@ -226,6 +234,28 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    dcp: bool = param(
+        False,
+        flag="--dcp",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="enable grouped-superpage decode context parallelism (defaults to DCP=TP on single-host PCIe TP=2/3/4;"
+             " combine with --dcp-degree 2 on TP=4 for paired 2-GPU DCP subgroups)",
+        status_label=None,
+    )
+    dcp_degree: int | None = param(
+        None,
+        flag="--dcp-degree",
+        metavar="N",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="explicit grouped-superpage DCP shard degree (1 to disable, or 2, 3, 4;"
+             " must divide TP world size, e.g. 2 or 4 on TP=4)",
+        status_label=None,
+    )
     resident_max_concurrency: int | None = param(
         None,
         flag="--resident-max-concurrency",
@@ -290,6 +320,9 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.dcp) is not bool:
+            raise TypeError("dcp must be a boolean")
+        validate_dcp_degree(self.dcp_degree, allow_none=True)
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -302,6 +335,55 @@ class DeepSeek41Parameters(RecipeParameters):
             raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
         if self.vocabulary_parallel_sampling and self.draft_quantization.markov_head_quantization == "nvfp4":
             raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
+
+    @property
+    def dcp_enabled(self) -> bool:
+        if self.dcp_degree is not None:
+            return self.dcp_degree > 1
+        return bool(self.dcp)
+
+    def effective_dcp_degree(
+        self,
+        world_size: int | None = None,
+        *,
+        error_cls: type[Exception] = UsageError,
+    ) -> int:
+        if self.dcp_degree is not None:
+            return int(self.dcp_degree)
+        if not self.dcp:
+            return 1
+        if world_size is None:
+            raise error_cls(
+                "DeepSeek V4.1 --dcp requires a known TP world size in (2, 3, 4) or an explicit --dcp-degree"
+            )
+        world = int(world_size)
+        if world not in SUPPORTED_DCP_DEGREES:
+            raise error_cls(f"DeepSeek V4.1 DCP requires TP in (2, 3, 4), got TP={world}")
+        return world
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        parts = super().status_parts(context)
+        if self.dcp_enabled:
+            if self.dcp_degree is not None or context.world_size in SUPPORTED_DCP_DEGREES:
+                parts.append(f"DCP={self.effective_dcp_degree(context.world_size)}")
+            else:
+                parts.append("DCP")
+        return parts
+
+    def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_page_tokens(page_tokens, context)
+        if not self.dcp_enabled or (self.dcp_degree is None and context.world_size is None):
+            return base
+        return dcp_page_tokens(self.effective_dcp_degree(context.world_size))
+
+    def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_context(context_tokens, context)
+        if not self.dcp_enabled or (self.dcp_degree is None and context.world_size is None):
+            return base
+        pt = dcp_page_tokens(self.effective_dcp_degree(context.world_size))
+        if base < pt:
+            raise UsageError(f"context ({base}) must be at least one DCP superpage ({pt} tokens)")
+        return (base // pt) * pt
 
     @staticmethod
     def _is_single_gpu_probe(gpus: tuple[Any, ...]) -> bool:
@@ -318,13 +400,14 @@ class DeepSeek41Parameters(RecipeParameters):
         is_roce: bool | None = None,
     ) -> DeepSeek41TP3Policy:
         """Resolve the typed SM120 / TP=1..4 (MXFP4 & TrellisMX) memory, prefill, and decode policy."""
+        default_world = int(self.dcp_degree) if (self.dcp_enabled and self.dcp_degree is not None) else 4
         world = world_size if world_size is not None else (
-            context.world_size if context is not None and context.world_size is not None else 4
+            context.world_size if context is not None and context.world_size is not None else default_world
         )
         gpus = () if context is None else tuple(context.gpus or ())
         is_sm103 = bool(gpus and all(gpu.capability == (10, 3) for gpu in gpus))
         resolved_sm121 = (
-            bool(gpus and all(gpu.capability == (12, 1) for gpu in gpus))
+            is_sm121_topology(tuple(gpu.capability for gpu in gpus))
             if is_sm121 is None
             else bool(is_sm121)
         )
@@ -334,7 +417,11 @@ class DeepSeek41Parameters(RecipeParameters):
                 for gpu in gpus
                 if (host := getattr(gpu, "host", None)) is not None
             }
-            resolved_roce = bool(self.multi_host) or len(gpu_hosts) > 1
+            resolved_roce = is_dcp_roce_topology(
+                spans_hosts=bool(self.multi_host) or len(gpu_hosts) > 1,
+                roce_ring=self.roce_ring,
+                roce_chain=self.roce_chain,
+            )
         else:
             resolved_roce = bool(is_roce)
         is_trellismx = (
@@ -370,6 +457,8 @@ class DeepSeek41Parameters(RecipeParameters):
             shared_extents=shared_extents,
             multi_tp=multi_tp,
             trellismx=is_trellismx,
+            dcp=self.dcp_enabled,
+            dcp_degree=self.dcp_degree,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
         )
@@ -425,6 +514,12 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
             allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
+        if self.dcp_enabled:
+            req_d = self.dcp_degree
+            if req_d is not None:
+                sizes = tuple(size for size in sizes if size in (2, 3, 4) and size % req_d == 0)
+            else:
+                sizes = tuple(size for size in sizes if size in (2, 3, 4))
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -451,6 +546,34 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
                 )
+        explicit_flags = getattr(context, "explicit_flags", frozenset()) or frozenset()
+        if (
+            ("--no-dcp" in explicit_flags or "dcp" in explicit_flags)
+            and not self.dcp
+            and self.dcp_degree is not None
+            and self.dcp_degree > 1
+        ):
+            raise UsageError("cannot combine --no-dcp with --dcp-degree > 1")
+        if ("--dcp" in explicit_flags or "dcp" in explicit_flags) and self.dcp and self.dcp_degree == 1:
+            raise UsageError("cannot combine --dcp with --dcp-degree 1")
+        if self.dcp_enabled:
+            dcp_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            gpu_hosts = {host for gpu in context.gpus if (host := getattr(gpu, "host", None)) is not None}
+            validate_dcp_topology(
+                dcp=self.dcp_enabled,
+                dcp_degree=self.dcp_degree,
+                world_size=dcp_world,
+                is_dfly2=bool(self.speculation is not None and self.speculation.method == "dfly2"),
+                is_sm103=any(gpu.capability == (10, 3) for gpu in context.gpus),
+                is_sm121=is_sm121_topology(tuple(gpu.capability for gpu in context.gpus)),
+                is_roce=is_dcp_roce_topology(
+                    spans_hosts=bool(self.multi_host) or len(gpu_hosts) > 1,
+                    roce_ring=self.roce_ring,
+                    roce_chain=self.roce_chain,
+                ),
+                check_b12x=True,
+                error_cls=UsageError,
+            )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -737,6 +860,16 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
+        dcp_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+        entries = [item for item in entries if item[0] not in ("dcp", "dcp_degree")]
+        if self.dcp_enabled:
+            entries.append(("dcp", ParameterScope.DEPLOYMENT, True))
+            if self.dcp_degree is not None or dcp_world in SUPPORTED_DCP_DEGREES:
+                entries.append(
+                    ("dcp_degree", ParameterScope.DEPLOYMENT, int(self.effective_dcp_degree(dcp_world)))
+                )
+        else:
+            entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
         steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest
@@ -771,6 +904,18 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         result = super().to_dict(context)
+        dcp_world = (
+            self.tensor_parallel
+            if self.tensor_parallel is not None
+            else (None if context is None else context.world_size)
+        )
+        if self.dcp_enabled:
+            result["dcp"] = True
+            if self.dcp_degree is not None or dcp_world in SUPPORTED_DCP_DEGREES:
+                result["dcp_degree"] = int(self.effective_dcp_degree(dcp_world))
+        else:
+            result["dcp"] = False
+            result["dcp_degree"] = None
         if self.speculation is not None and isinstance(result.get("speculation"), dict):
             result["speculation"] = {
                 **result["speculation"],
@@ -834,7 +979,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     spans_hosts = ranks is not None and len(set(ranks.hosts)) > 1
     plan_gpus = tuple(getattr(plan, "gpus", ()) or ())
     is_sm121 = (
-        bool(all(gpu.capability == (12, 1) for gpu in plan_gpus))
+        is_sm121_topology(tuple(gpu.capability for gpu in plan_gpus))
         if plan_gpus
         else None
     )
@@ -854,7 +999,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         world_size=plan.world_size,
         trellismx=(tmx_source is not None),
         is_sm121=is_sm121,
-        is_roce=spans_hosts if ranks is not None else None,
+        is_roce=(
+            is_dcp_roce_topology(
+                spans_hosts=spans_hosts,
+                roce_ring=plan.parameters.roce_ring,
+                roce_chain=plan.parameters.roce_chain,
+            )
+            if ranks is not None
+            else None
+        ),
     )
     config = PreparationConfig(
         **prep_kwargs,
